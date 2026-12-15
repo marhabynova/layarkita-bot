@@ -1,5 +1,7 @@
 """Unit tests for movie metadata parser."""
 
+from app.config import Settings
+from app.services.channel_setup import resolve_category_key
 from app.services.indexer import parse_movie_metadata
 
 
@@ -47,3 +49,29 @@ def test_parse_season_in_title() -> None:
     assert parsed.season == 2
     assert parsed.episode == 1
     assert parsed.title == "Black Clover — S2 • Eps 01"
+
+
+def test_resolve_category_and_target_channel_routing() -> None:
+    assert resolve_category_key("Anime, Action", "Solo Leveling") == "anime"
+    assert resolve_category_key("Drama, Romance", "My Demon (Drakor)") == "drakor"
+    assert resolve_category_key("Action", "One Piece Dub Indo") == "dubindo"
+    assert resolve_category_key("Action, Adventure", "John Wick") == "action"
+    assert resolve_category_key("Documentary", "Planet Earth") == "main"
+
+    cfg = Settings(
+        storage_channel_id=-100999,
+        category_channels={
+            "anime": -100111,
+            "drakor": -100222,
+            "dubindo": -100333,
+            "main": -100444,
+        },
+    )
+    assert cfg.get_target_channel_id("Anime", "Solo Leveling") == -100111
+    assert cfg.get_target_channel_id("Kdrama", "Queen of Tears") == -100222
+    assert cfg.get_target_channel_id("Anime", "Naruto Dub Indo") == -100333
+    assert cfg.get_target_channel_id("Action", "Mad Max") == -100444
+    assert cfg.all_storage_channel_ids == {-100999, -100111, -100222, -100333, -100444}
+
+    fallback_cfg = Settings(storage_channel_id=-100999, category_channels={})
+    assert fallback_cfg.get_target_channel_id("Action", "Mad Max") == -100999

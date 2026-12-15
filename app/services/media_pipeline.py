@@ -686,14 +686,16 @@ async def ingest_url_to_channel(
         header_line = f"{parsed.title}{year_str}{genre_str} | {quality_tag}{type_str}"
         channel_caption = f"{header_line}\n{' '.join(tags)}".strip()
 
+        target_chat_id = settings.get_target_channel_id(parsed.genre, parsed.title)
         sent = await bot.send_video(
-            chat_id=settings.storage_channel_id,
+            chat_id=target_chat_id,
             video=FSInputFile(output_video),
             caption=channel_caption,
             width=width,
             height=height,
             duration=duration_final,
             supports_streaming=True,
+            protect_content=settings.protect_content,
             request_timeout=300,
         )
         file_id = sent.video.file_id if sent.video else (

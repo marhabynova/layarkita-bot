@@ -1,10 +1,13 @@
 """Application configuration loaded from environment variables."""
 
+import json
 from functools import lru_cache
 from typing import Annotated, Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from app.services.channel_setup import resolve_category_key
 
 
 class Settings(BaseSettings):
@@ -15,6 +18,7 @@ class Settings(BaseSettings):
     bot_token: str = ""
     admin_ids: Annotated[list[int], NoDecode] = []
     storage_channel_id: int = 0
+    category_channels: Annotated[dict[str, int], NoDecode] = {}
 
     database_url: str = ""
     database_urls: Annotated[list[str], NoDecode] = []
@@ -83,6 +87,40 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]
         return []
+
+    @field_validator("category_channels", mode="before")
+    @classmethod
+    def _parse_category_channels(cls, value: object) -> dict[str, int]:
+        if isinstance(value, dict):
+            return {str(k).strip().lower(): int(v) for k, v in value.items() if str(v).strip()}
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return {}
+            if raw.startswith("{"):
+                data = json.loads(raw)
+                return {str(k).strip().lower(): int(v) for k, v in data.items()}
+            out: dict[str, int] = {}
+            for part in raw.split(","):
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    if k.strip() and v.strip():
+                        out[k.strip().lower()] = int(v.strip())
+            return out
+        return {}
+
+    def get_target_channel_id(self, genre: str | None, title: str | None = None) -> int:
+        """Resolve dedicated category channel ID, falling back to storage_channel_id."""
+        cat_key = resolve_category_key(genre, title)
+        return self.category_channels.get(cat_key) or self.category_channels.get("main") or self.storage_channel_id
+
+    @property
+    def all_storage_channel_ids(self) -> set[int]:
+        """Return all configured storage/category channel IDs."""
+        ids = {cid for cid in self.category_channels.values() if cid}
+        if self.storage_channel_id:
+            ids.add(self.storage_channel_id)
+        return ids
 
     @property
     def is_postgres(self) -> bool:

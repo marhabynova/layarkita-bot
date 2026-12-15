@@ -12,6 +12,7 @@ COPY pyproject.toml ./
 RUN uv sync --no-dev --no-install-project
 
 COPY app ./app
+COPY assets ./assets
 
 EXPOSE 7860
 

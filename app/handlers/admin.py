@@ -2,15 +2,27 @@
 
 import asyncio
 import logging
+from contextlib import suppress
 from html import escape
+from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import ChatMemberUpdated, Message
+from aiogram.types import (
+    CallbackQuery,
+    ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from app.config import Settings
 from app.db.base import Database
+from app.services.channel_setup import (
+    CHANNEL_CATEGORIES,
+    apply_channel_profile,
+)
 from app.services.indexer import parse_movie_metadata
 from app.services.media_pipeline import ingest_url_to_channel
 from app.services.trending_pipeline import run_trending_sync
@@ -25,47 +37,160 @@ def _is_admin(message: Message, settings: Settings) -> bool:
     return bool(message.from_user and message.from_user.id in settings.admin_ids)
 
 
+def _save_category_channels_to_env(mapping: dict[str, int]) -> None:
+    env_path = Path(".env")
+    if not env_path.exists():
+        return
+    serialized = ",".join(f"{k}:{v}" for k, v in sorted(mapping.items()))
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    out: list[str] = []
+    replaced = False
+    for line in lines:
+        if line.startswith("CATEGORY_CHANNELS="):
+            out.append(f"CATEGORY_CHANNELS={serialized}")
+            replaced = True
+        else:
+            out.append(line)
+    if not replaced:
+        out.append(f"CATEGORY_CHANNELS={serialized}")
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def _channel_bind_keyboard(chat_id: int, settings: Settings) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx in range(0, len(CHANNEL_CATEGORIES), 2):
+        pair = CHANNEL_CATEGORIES[idx : idx + 2]
+        row: list[InlineKeyboardButton] = []
+        for cat in pair:
+            mark = "✅ " if settings.category_channels.get(cat.key) == chat_id else ""
+            row.append(
+                InlineKeyboardButton(
+                    text=f"{mark}{cat.title.replace('Layarkita • ', '')}",
+                    callback_data=f"bindch:{cat.key}:{chat_id}",
+                )
+            )
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @router.my_chat_member()
 async def on_bot_channel_status(
     event: ChatMemberUpdated, bot: Bot, settings: Settings
 ) -> None:
-    """Log & notify admin whenever the bot is added/promoted in a channel."""
+    """Log & notify admin with 1-click category selector when bot is promoted in a channel."""
     if event.chat.type != "channel":
         return
     status = event.new_chat_member.status
     logger.info("Bot channel membership update: %s (%s) -> %s", event.chat.title, event.chat.id, status)
     if status == "administrator" and settings.admin_ids:
-        try:
+        with suppress(TelegramAPIError):
             await bot.send_message(
                 settings.admin_ids[0],
-                f"📢 Channel terdeteksi:\n<b>{escape(event.chat.title or 'Tanpa Nama')}</b>\n"
-                f"ID: <code>{event.chat.id}</code>",
+                f"📢 Channel terdeteksi: <b>{escape(event.chat.title or 'Tanpa Nama')}</b>\n"
+                f"ID: <code>{event.chat.id}</code>\n\n"
+                "Pilih kategori untuk otomatis pasang <b>Nama + Deskripsi + Logo</b>:",
+                reply_markup=_channel_bind_keyboard(event.chat.id, settings),
                 parse_mode="HTML",
             )
-        except TelegramAPIError:
-            pass
 
 
 @router.message(F.forward_from_chat)
 async def on_admin_forward_channel(message: Message, settings: Settings) -> None:
-    """Reveal forwarded channel ID to admin for quick 11-channel setup."""
+    """Show 1-click category setup buttons when admin forwards any channel message."""
     if not _is_admin(message, settings) or not message.forward_from_chat:
         return
     ch = message.forward_from_chat
     if ch.type == "channel":
         await message.answer(
             f"📢 <b>Channel Terdeteksi:</b> {escape(ch.title or 'Tanpa Nama')}\n"
-            f"ID: <code>{ch.id}</code>",
+            f"ID: <code>{ch.id}</code>\n\n"
+            "Pilih kategori untuk otomatis atur <b>Nama, Deskripsi & Logo PP</b> channel ini:",
+            reply_markup=_channel_bind_keyboard(ch.id, settings),
             parse_mode="HTML",
         )
+
+
+@router.callback_query(F.data.startswith("bindch:"))
+async def cb_bind_channel_category(
+    callback: CallbackQuery, bot: Bot, settings: Settings
+) -> None:
+    """Apply title, description, and brand-consistent logo to a channel and save routing."""
+    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
+        await callback.answer("Khusus admin.", show_alert=True)
+        return
+    _, cat_key, chat_id_str = callback.data.split(":", 2)
+    chat_id = int(chat_id_str)
+    await callback.answer("⏳ Mengatur channel & upload logo...")
+    try:
+        cat = await apply_channel_profile(bot, chat_id, cat_key)
+    except TelegramAPIError as exc:
+        if callback.message:
+            await callback.message.answer(
+                f"❌ Gagal mengatur channel <code>{chat_id}</code>: {escape(str(exc))}\n"
+                "Pastikan bot sudah Admin dengan izin ubah info channel.",
+                parse_mode="HTML",
+            )
+        return
+
+    settings.category_channels[cat_key] = chat_id
+    _save_category_channels_to_env(settings.category_channels)
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ <b>Channel Siap!</b>\n"
+            f"• Nama: <b>{escape(cat.title)}</b>\n"
+            f"• ID: <code>{chat_id}</code>\n"
+            f"• Logo & Deskripsi: <b>Terpasang</b>\n"
+            f"• Total channel terhubung: <b>{len(settings.category_channels)}/11</b>\n\n"
+            "<i>Pastikan di pengaturan Telegram channel sudah aktif: Edit Channel → Channel Type → Restrict Saving Content.</i>",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("setupchannels"))
+async def cmd_setup_channels_bulk(
+    message: Message, bot: Bot, settings: Settings
+) -> None:
+    """Bulk configure channels: /setupchannels -1001,-1002,... or /setupchannels anime:-1001,drakor:-1002."""
+    if not _is_admin(message, settings):
+        return
+    raw = (message.text or "").split(maxsplit=1)
+    if len(raw) < 2:
+        cats_list = ", ".join(c.key for c in CHANNEL_CATEGORIES)
+        await message.answer(
+            "Kirim daftar ID channel dipisah koma (atau format <code>kategori:id</code>):\n"
+            f"Urutan kategori: <code>{cats_list}</code>\n\n"
+            "Atau lebih mudah: <b>forward 1 pesan dari tiap channel ke bot ini</b>, lalu tinggal klik kategorinya.",
+            parse_mode="HTML",
+        )
+        return
+
+    tokens = [t.strip() for t in raw[1].replace("\n", ",").split(",") if t.strip()]
+    pairs: list[tuple[str, int]] = []
+    for idx, tok in enumerate(tokens):
+        if ":" in tok:
+            k, v = tok.split(":", 1)
+            pairs.append((k.strip().lower(), int(v.strip())))
+        elif idx < len(CHANNEL_CATEGORIES):
+            pairs.append((CHANNEL_CATEGORIES[idx].key, int(tok)))
+
+    ok_lines: list[str] = []
+    for cat_key, cid in pairs:
+        try:
+            cat = await apply_channel_profile(bot, cid, cat_key)
+            settings.category_channels[cat_key] = cid
+            ok_lines.append(f"✅ {cat.title} (<code>{cid}</code>)")
+        except (TelegramAPIError, KeyError, ValueError) as exc:
+            ok_lines.append(f"❌ {cat_key} (<code>{cid}</code>): {escape(str(exc))}")
+    _save_category_channels_to_env(settings.category_channels)
+    await message.answer("\n".join(ok_lines) or "Tidak ada channel diproses.", parse_mode="HTML")
 
 
 @router.channel_post()
 async def auto_index_channel_post(
     message: Message, db: Database, settings: Settings
 ) -> None:
-    """Automatically index videos uploaded or forwarded to the Private Storage Channel."""
-    if not settings.storage_channel_id or message.chat.id != settings.storage_channel_id:
+    """Automatically index videos uploaded or forwarded to any Layarkita Vault Channel."""
+    if message.chat.id not in settings.all_storage_channel_ids:
         return
 
     file_id: str | None = None
