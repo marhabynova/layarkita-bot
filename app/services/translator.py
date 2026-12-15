@@ -1,0 +1,154 @@
+"""Advanced subtitle (.srt/.vtt) and metadata translation service."""
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+from deep_translator import GoogleTranslator
+from deep_translator.exceptions import BaseError as TranslatorError
+
+from app.config import Settings
+
+logger = logging.getLogger(__name__)
+
+_SRT_BLOCK_RE = re.compile(
+    r"(?:^|\n)(\d+)\s*\n(\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}[^\n]*)\n([\s\S]*?)(?=\n\n|\Z)"
+)
+_VTT_TIME_RE = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d{3})")
+
+
+@dataclass(slots=True)
+class SubtitleCue:
+    """Single parsed SRT subtitle block."""
+
+    index: str
+    timing: str
+    text: str
+
+
+def parse_srt(content: str) -> list[SubtitleCue]:
+    """Parse SRT or VTT-converted text into SubtitleCue items."""
+    normalized = content.replace("\r\n", "\n").strip()
+    if normalized.startswith("WEBVTT"):
+        # Strip WEBVTT header and convert VTT dot-milliseconds to SRT comma-milliseconds
+        lines = normalized.split("\n", 1)
+        normalized = _VTT_TIME_RE.sub(r"\1,\2", lines[1] if len(lines) > 1 else "")
+
+    cues: list[SubtitleCue] = []
+    for match in _SRT_BLOCK_RE.finditer(normalized):
+        cues.append(
+            SubtitleCue(
+                index=match.group(1).strip(),
+                timing=match.group(2).strip(),
+                text=match.group(3).strip(),
+            )
+        )
+    return cues
+
+
+def render_srt(cues: list[SubtitleCue]) -> str:
+    """Render SubtitleCue list back into standard SRT format."""
+    blocks = [f"{c.index}\n{c.timing}\n{c.text}" for c in cues if c.text]
+    return "\n\n".join(blocks) + "\n"
+
+
+async def _translate_batch_llm(
+    texts: list[str],
+    target_lang: str,
+    settings: Settings,
+) -> list[str] | None:
+    """Translate a batch of dialogue lines using an OpenAI-compatible LLM endpoint."""
+    if not settings.translate_api_url or not settings.translate_api_key:
+        return None
+
+    numbered = "\n".join(f"[{i}] {t.replace(chr(10), ' ')}" for i, t in enumerate(texts))
+    prompt = (
+        f"Translate the following movie subtitle lines into natural, conversational {target_lang}. "
+        "Preserve slang, tone, and keep the exact `[index]` prefix on each line:\n\n"
+        f"{numbered}"
+    )
+    endpoint = f"{settings.translate_api_url.rstrip('/')}/chat/completions"
+    headers = {"Authorization": f"Bearer {settings.translate_api_key}"}
+    payload = {
+        "model": settings.translate_model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(endpoint, headers=headers, json=payload)
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        logger.warning("LLM translation failed (%s), falling back to free translator.", exc)
+        return None
+
+    translated = list(texts)
+    for line in content.splitlines():
+        m = re.match(r"^\[(\d+)\]\s*(.+)$", line.strip())
+        if m:
+            idx = int(m.group(1))
+            if 0 <= idx < len(translated):
+                translated[idx] = m.group(2).strip()
+    return translated
+
+
+def _translate_batch_free_sync(texts: list[str], target_lang: str) -> list[str]:
+    """Translate a batch of lines synchronously using free GoogleTranslator."""
+    translator = GoogleTranslator(source="auto", target=target_lang)
+    joined = "\n|||\n".join(t.replace("\n", " ") for t in texts)
+    try:
+        result = translator.translate(joined) or joined
+        parts = [p.strip() for p in result.split("|||")]
+        if len(parts) == len(texts):
+            return parts
+    except (TranslatorError, OSError, ValueError) as exc:
+        logger.warning("Batch free translation failed: %s", exc)
+
+    # Line-by-line fallback if delimiter was altered
+    out: list[str] = []
+    for t in texts:
+        try:
+            out.append(translator.translate(t) or t)
+        except (TranslatorError, OSError, ValueError):
+            out.append(t)
+    return out
+
+
+async def translate_texts(
+    texts: list[str], target_lang: str, settings: Settings
+) -> list[str]:
+    """Translate a list of strings using LLM if configured, else free GoogleTranslator."""
+    if not texts:
+        return []
+    llm_result = await _translate_batch_llm(texts, target_lang, settings)
+    if llm_result is not None:
+        return llm_result
+    return await asyncio.to_thread(_translate_batch_free_sync, texts, target_lang)
+
+
+async def translate_subtitle_file(
+    src_path: Path,
+    dest_path: Path,
+    target_lang: str,
+    settings: Settings,
+    batch_size: int = 25,
+) -> Path:
+    """Translate an SRT/VTT subtitle file to target_lang and save as SRT."""
+    raw = src_path.read_text(encoding="utf-8", errors="replace")
+    cues = parse_srt(raw)
+    if not cues:
+        dest_path.write_text(raw, encoding="utf-8")
+        return dest_path
+
+    for start in range(0, len(cues), batch_size):
+        chunk = cues[start : start + batch_size]
+        translated = await translate_texts([c.text for c in chunk], target_lang, settings)
+        for cue, new_text in zip(chunk, translated, strict=True):
+            cue.text = new_text
+
+    dest_path.write_text(render_srt(cues), encoding="utf-8")
+    return dest_path

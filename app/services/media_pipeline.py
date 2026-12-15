@@ -1,0 +1,535 @@
+"""yt-dlp download, subtitle translation, ffmpeg quality enhancement, and channel upload."""
+
+import asyncio
+import ipaddress
+import json
+import logging
+import re
+import shutil
+import socket
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yt_dlp
+from aiogram import Bot
+from aiogram.types import FSInputFile
+
+from app.config import Settings
+from app.db.base import Database
+from app.services.indexer import parse_movie_metadata
+from app.services.translator import translate_subtitle_file
+
+logger = logging.getLogger(__name__)
+
+_DUB_INDO_RE = re.compile(r"\b(dub(?:bed|bing)?\s*indo|dub\s*id|audio\s*indo)\b", re.IGNORECASE)
+
+
+def is_dub_indo(*texts: str | None) -> bool:
+    """Return True if any title/caption indicates Indonesian dubbed audio (no subtitles needed)."""
+    return any(bool(t and _DUB_INDO_RE.search(t)) for t in texts)
+
+
+@dataclass(slots=True)
+class DownloadedMedia:
+    """Result of a yt-dlp download job."""
+
+    video_path: Path
+    subtitle_path: Path | None
+    subtitle_lang: str | None
+    title: str
+    duration_sec: int
+
+
+@dataclass(slots=True)
+class IngestResult:
+    """Result after processing and indexing a movie into the Storage Channel."""
+
+    movie_id: int
+    title: str
+    channel_message_id: int
+    preset_used: str
+    subtitle_translated: bool
+
+
+def validate_public_http_url(url: str) -> str:
+    """Reject non-HTTP(S) schemes and private/loopback/metadata IPs (anti-SSRF)."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("URL harus memakai skema http:// atau https:// yang valid.")
+
+    host = parsed.hostname.lower()
+    if host in ("localhost", "localhost.localdomain"):
+        raise ValueError("Host lokal tidak diizinkan.")
+
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise ValueError(f"Domain tidak dapat di-resolve: {host}") from exc
+
+    for info in infos:
+        ip_str = info[4][0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError("Akses ke IP privat/internal/metadata diblokir.")
+
+    return url.strip()
+
+
+def _sync_ytdlp_download(
+    url: str,
+    work_dir: Path,
+    settings: Settings,
+    playlist_item: int = 1,
+    skip_subtitles: bool = False,
+) -> DownloadedMedia:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    outtmpl = str(work_dir / "%(title).80s [%(id)s].%(ext)s")
+    proxy = settings.ytdlp_proxy or settings.telegram_proxy
+
+    ydl_opts: dict[str, object] = {
+        "format": (
+            "bestvideo[height<=720][filesize<44M]+bestaudio"
+            "/best[height<=720][filesize<46M]"
+            "/bestvideo[height<=720]+bestaudio"
+            "/best[height<=720]"
+            "/bestvideo[height<=480]+bestaudio"
+            "/best[height<=480]/bestvideo+bestaudio/best"
+        ),
+        "max_filesize": 450 * 1024 * 1024,
+        "playlist_items": str(max(1, playlist_item)),
+        "concurrent_fragment_downloads": 6,
+        "merge_output_format": "mp4",
+        "outtmpl": outtmpl,
+        "writesubtitles": not skip_subtitles,
+        "writeautomaticsub": not skip_subtitles,
+        "subtitleslangs": [settings.target_subtitle_lang, "en"],
+        "subtitlesformat": "srt/vtt/best",
+        "quiet": True,
+        "no_warnings": True,
+    }
+    host = (urlparse(url).hostname or "").lower()
+    bypass_tor_hosts = ("bilibili.tv", "dailymotion.com", "vimeo.com")
+    if proxy and not any(host.endswith(h) for h in bypass_tor_hosts):
+        ydl_opts["proxy"] = proxy
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except yt_dlp.utils.DownloadError as err:
+        err_l = str(err).lower()
+        if proxy and any(
+            tok in err_l
+            for tok in ("403", "no video formats", "blocked", "timed out", "timeout")
+        ):
+            logger.warning("yt-dlp via proxy failed (%s), retrying direct.", err)
+            ydl_opts.pop("proxy", None)
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        elif "subtitle" in err_l or "429" in err_l:
+            logger.warning("Subtitle download failed (%s), retrying video without subtitles.", err)
+            ydl_opts["writesubtitles"] = False
+            ydl_opts["writeautomaticsub"] = False
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        else:
+            raise
+    if not info:
+        raise ValueError("yt-dlp failed to extract media info.")
+    if isinstance(info, dict) and "entries" in info:
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise ValueError("yt-dlp playlist returned no entries.")
+        info = entries[0]
+    filename = Path(ydl.prepare_filename(info))
+    if not filename.exists():
+        mp4_candidate = filename.with_suffix(".mp4")
+        if mp4_candidate.exists():
+            filename = mp4_candidate
+        else:
+            video_candidates = [
+                p
+                for ext in ("*.mp4", "*.m4v", "*.mkv", "*.webm", "*.mov", "*.ogv", "*.avi")
+                for p in work_dir.glob(ext)
+            ]
+            if not video_candidates:
+                raise FileNotFoundError("Downloaded video file not found (or exceeded max_filesize).")
+            filename = video_candidates[0]
+
+    # Locate downloaded subtitle (prefer target language, fallback to any .srt/.vtt)
+    sub_path: Path | None = None
+    sub_lang: str | None = None
+    for ext in ("srt", "vtt"):
+        target_sub = filename.with_suffix(f".{settings.target_subtitle_lang}.{ext}")
+        if target_sub.exists():
+            sub_path = target_sub
+            sub_lang = settings.target_subtitle_lang
+            break
+    if sub_path is None:
+        for candidate in sorted(work_dir.glob("*.srt")) + sorted(work_dir.glob("*.vtt")):
+            sub_path = candidate
+            sub_lang = "en"
+            break
+
+    return DownloadedMedia(
+        video_path=filename,
+        subtitle_path=sub_path,
+        subtitle_lang=sub_lang,
+        title=str(info.get("title") or filename.stem),
+        duration_sec=int(info.get("duration") or 0),
+    )
+
+
+def build_ffmpeg_args(
+    input_video: Path,
+    output_video: Path,
+    preset: str = "fast",
+    subtitle_path: Path | None = None,
+) -> list[str]:
+    """Build ffmpeg CLI arguments for quality enhancement and optional soft-sub embedding."""
+    cmd = ["ffmpeg", "-y", "-i", str(input_video)]
+    if subtitle_path and subtitle_path.exists():
+        cmd.extend(["-i", str(subtitle_path), "-map", "0:v:0", "-map", "0:a:0?", "-map", "1:0", "-dn"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?", "-dn"])
+
+    if preset == "upscale_1080p":
+        cmd.extend(
+            [
+                "-vf",
+                "scale=1920:-2:flags=lanczos,unsharp=5:5:0.8:3:3:0.4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-af",
+                "loudnorm",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ]
+        )
+    elif preset == "enhance":
+        cmd.extend(
+            [
+                "-vf",
+                "hqdn3d=1.5:1.5:6:6,unsharp=5:5:0.8:3:3:0.4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-af",
+                "loudnorm",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ]
+        )
+    else:
+        # "fast": zero re-encode, remux with faststart for instant Telegram streaming
+        cmd.extend(["-c:v", "copy", "-c:a", "copy"])
+
+    if subtitle_path and subtitle_path.exists():
+        cmd.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=ind"])
+
+    cmd.extend(["-map_metadata", "-1", "-movflags", "+faststart", str(output_video)])
+    return cmd
+
+
+async def probe_video_dimensions(video_path: Path) -> tuple[int | None, int | None, int | None]:
+    """Read (width, height, duration_sec) via ffprobe for proper Telegram landscape playback."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,duration",
+        "-of",
+        "json",
+        str(video_path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode != 0:
+            return None, None, None
+        data = json.loads(stdout.decode(errors="replace"))
+        streams = data.get("streams") or []
+        if not streams:
+            return None, None, None
+        st = streams[0]
+        w = int(st["width"]) if st.get("width") else None
+        h = int(st["height"]) if st.get("height") else None
+        dur = int(float(st["duration"])) if st.get("duration") else None
+        return w, h, dur
+    except (OSError, ValueError, KeyError):
+        return None, None, None
+
+
+async def run_ffmpeg(args: list[str]) -> None:
+    """Execute ffmpeg asynchronously and raise RuntimeError on non-zero exit."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        err_tail = stderr.decode(errors="replace")[-400:]
+        raise RuntimeError(f"ffmpeg exited with {proc.returncode}: {err_tail}")
+
+
+def _calc_fit_profile(dur_sec: int) -> tuple[int, int, int]:
+    """Compute (video_kbps, audio_kbps, target_width) so output fits <47MB without macroblocking."""
+    dur = max(1, dur_sec)
+    total_kbps = max(96, int((44 * 8 * 1024) / dur))
+    audio_kbps = 48 if total_kbps < 180 else (64 if total_kbps < 320 else 96)
+    video_kbps = max(64, total_kbps - audio_kbps)
+    if video_kbps >= 450:
+        target_w = 1280
+    elif video_kbps >= 260:
+        target_w = 960
+    elif video_kbps >= 150:
+        target_w = 854
+    else:
+        target_w = 640
+    return video_kbps, audio_kbps, target_w
+
+
+def _build_hq_fit_cmd(
+    src_path: Path,
+    out_path: Path,
+    dur_sec: int,
+    subtitle_path: Path | None = None,
+    upscale: bool = False,
+) -> list[str]:
+    """Build high-efficiency libx264 medium-preset command with bitrate-matched resolution."""
+    video_kbps, audio_kbps, target_w = _calc_fit_profile(dur_sec)
+    scale_expr = (
+        f"scale={target_w}:-2:flags=lanczos"
+        if upscale
+        else f"scale='min({target_w},iw)':-2:flags=lanczos"
+    )
+    vf = f"hqdn3d=1.0:1.0:4:4,{scale_expr},unsharp=5:5:0.45:3:3:0.25"
+    cmd = ["ffmpeg", "-y", "-i", str(src_path)]
+    if subtitle_path and subtitle_path.exists():
+        cmd.extend(["-i", str(subtitle_path), "-map", "0:v:0", "-map", "0:a:0?", "-map", "1:0"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+    cmd.extend(
+        [
+            "-dn",
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "3",
+            "-refs",
+            "3",
+            "-rc-lookahead",
+            "30",
+            "-aq-mode",
+            "2",
+            "-b:v",
+            f"{video_kbps}k",
+            "-maxrate",
+            f"{int(video_kbps * 1.15)}k",
+            "-bufsize",
+            f"{video_kbps * 2}k",
+            "-c:a",
+            "aac",
+            "-b:a",
+            f"{audio_kbps}k",
+        ]
+    )
+    if subtitle_path and subtitle_path.exists():
+        cmd.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=ind"])
+    cmd.extend(["-map_metadata", "-1", "-movflags", "+faststart", str(out_path)])
+    return cmd
+
+
+async def ingest_url_to_channel(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    url: str,
+    custom_title: str | None = None,
+    preset: str | None = None,
+    translate_sub: bool | None = None,
+    playlist_item: int = 1,
+) -> IngestResult:
+    """Download URL via yt-dlp, translate subtitle, enhance via ffmpeg, and upload to Vault."""
+    if not settings.storage_channel_id:
+        raise RuntimeError("STORAGE_CHANNEL_ID is not configured.")
+
+    safe_url = validate_public_http_url(url)
+    active_preset = preset or settings.default_quality_preset
+    if active_preset not in ("fast", "enhance", "upscale_1080p"):
+        raise ValueError("Preset kualitas tidak valid.")
+    dub_indo_hint = is_dub_indo(custom_title)
+    should_translate = (
+        False
+        if dub_indo_hint
+        else (settings.auto_translate_subtitles if translate_sub is None else translate_sub)
+    )
+    work_dir = Path(settings.temp_download_dir) / uuid.uuid4().hex
+
+    try:
+        media = await asyncio.to_thread(
+            _sync_ytdlp_download,
+            safe_url,
+            work_dir,
+            settings,
+            playlist_item,
+            dub_indo_hint,
+        )
+
+        is_dub = dub_indo_hint or is_dub_indo(media.title)
+        final_sub = None if is_dub else media.subtitle_path
+        translated_flag = False
+        if (
+            not is_dub
+            and should_translate
+            and final_sub is not None
+            and media.subtitle_lang != settings.target_subtitle_lang
+        ):
+            translated_srt = work_dir / f"translated.{settings.target_subtitle_lang}.srt"
+            final_sub = await translate_subtitle_file(
+                final_sub,
+                translated_srt,
+                settings.target_subtitle_lang,
+                settings,
+            )
+            translated_flag = True
+
+        max_tg_bytes = 46 * 1024 * 1024
+        _, src_h, src_dur = await probe_video_dimensions(media.video_path)
+        dur_est = max(1, src_dur or media.duration_sec or 120)
+        needs_hd_upscale = active_preset == "fast" and src_h is not None and src_h < 720
+
+        # For longer videos (>15m) needing sub-HD upscale, perform single-pass HQ fit (<46 MiB)
+        if needs_hd_upscale and dur_est > 900:
+            logger.info(
+                "Source %sp (%ss); running single-pass HQ lanczos fit within Telegram limit.",
+                src_h,
+                dur_est,
+            )
+            output_video = work_dir / "hd_fit.mp4"
+            hd_cmd = _build_hq_fit_cmd(
+                media.video_path,
+                output_video,
+                dur_est,
+                subtitle_path=final_sub,
+                upscale=True,
+            )
+            await run_ffmpeg(hd_cmd)
+            active_preset = "upscale_1080p"
+        else:
+            if needs_hd_upscale:
+                logger.info(
+                    "Source height %sp < 720p; auto-upgrading preset to upscale_1080p.",
+                    src_h,
+                )
+                active_preset = "upscale_1080p"
+
+            output_video = work_dir / "processed.mp4"
+            if active_preset != "fast" or final_sub is not None:
+                args = build_ffmpeg_args(media.video_path, output_video, active_preset, final_sub)
+                await run_ffmpeg(args)
+            else:
+                output_video = media.video_path
+
+        # Telegram Bot API upload limit is 50,000,000 bytes; compress if larger than 46 MiB
+        if output_video.stat().st_size > max_tg_bytes:
+            compressed_video = work_dir / "tg_fit.mp4"
+            _, _, real_dur = await probe_video_dimensions(output_video)
+            dur = max(1, real_dur or dur_est)
+            fit_cmd = _build_hq_fit_cmd(output_video, compressed_video, dur, upscale=False)
+            await run_ffmpeg(fit_cmd)
+            output_video = compressed_video
+
+        display_title = custom_title or media.title
+        parsed = parse_movie_metadata(display_title, media.video_path.name)
+        quality_tag = "1080P" if active_preset == "upscale_1080p" else (parsed.quality or "HD")
+
+        tags: list[str] = ["#Series" if parsed.content_type == "series" else "#Film"]
+        if parsed.genre:
+            for g in parsed.genre.split(","):
+                clean_g = "".join(ch for ch in g.strip() if ch.isalnum())
+                if clean_g:
+                    tags.append(f"#{clean_g}")
+        if parsed.year:
+            tags.append(f"#{parsed.year}")
+        if quality_tag:
+            tags.append(f"#{quality_tag}")
+        year_str = f" ({parsed.year})" if parsed.year else ""
+        genre_str = f" | {parsed.genre}" if parsed.genre else ""
+        type_str = f" | {parsed.content_type.upper()}"
+        header_line = f"{parsed.title}{year_str}{genre_str} | {quality_tag}{type_str}"
+        channel_caption = f"{header_line}\n{' '.join(tags)}".strip()
+
+        width, height, probed_dur = await probe_video_dimensions(output_video)
+        duration_final = probed_dur or media.duration_sec or None
+
+        sent = await bot.send_video(
+            chat_id=settings.storage_channel_id,
+            video=FSInputFile(output_video),
+            caption=channel_caption,
+            width=width,
+            height=height,
+            duration=duration_final,
+            supports_streaming=True,
+            request_timeout=300,
+        )
+        file_id = sent.video.file_id if sent.video else (
+            sent.document.file_id if sent.document else ""
+        )
+        movie_id = await db.add_movie(
+            title=parsed.title,
+            year=parsed.year,
+            genre=parsed.genre,
+            quality=quality_tag,
+            file_id=file_id,
+            channel_message_id=sent.message_id,
+            duration_sec=media.duration_sec,
+            content_type=parsed.content_type,
+            series_name=parsed.series_name,
+            season=parsed.season,
+            episode=parsed.episode,
+        )
+        return IngestResult(
+            movie_id=movie_id,
+            title=parsed.title,
+            channel_message_id=sent.message_id,
+            preset_used=active_preset,
+            subtitle_translated=translated_flag,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
