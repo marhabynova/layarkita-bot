@@ -476,21 +476,71 @@ async def discover_trending_items(
     )
 
 
-def _sync_has_playlist_item(url: str, item_idx: int) -> bool:
-    """Check via yt-dlp whether a series playlist URL has episode item_idx."""
+def _sync_playlist_count(url: str, max_check: int = 24) -> int:
+    """Return number of available playlist items (up to max_check) via yt-dlp flat extract."""
     opts: dict[str, object] = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": True,
-        "playlist_items": str(item_idx),
+        "playlistend": max_check,
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
             entries = [e for e in (info or {}).get("entries", []) if e]
-            return len(entries) > 0
+            return len(entries)
     except yt_dlp.utils.DownloadError:
-        return False
+        return 0
+
+
+async def ingest_series_episodes(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    url: str,
+    series_caption: str,
+    max_episodes: int = 12,
+) -> list[IngestResult]:
+    """Ingest all missing episodes (up to max_episodes) for a series playlist cleanly."""
+    parsed = parse_movie_metadata(series_caption, None)
+    s_name = parsed.series_name or parsed.title
+    s_num = parsed.season or 1
+    existing_eps = await db.list_series_episodes(s_name)
+    have_nums = {(ep.season or 1, ep.episode or 1) for ep in existing_eps}
+
+    avail_count = await asyncio.to_thread(_sync_playlist_count, url, max_episodes)
+    total_to_try = max(1, min(max_episodes, avail_count or 1))
+    results: list[IngestResult] = []
+    for ep_num in range(1, total_to_try + 1):
+        if (s_num, ep_num) in have_nums:
+            continue
+        ep_title = format_episode_title(s_name, s_num, ep_num)
+        year_part = f" ({parsed.year})" if parsed.year else ""
+        genre_part = parsed.genre or "Anime"
+        ep_caption = f"{ep_title}{year_part} | {genre_part} | 720p"
+        try:
+            res = await ingest_url_to_channel(
+                bot=bot,
+                db=db,
+                settings=settings,
+                url=url,
+                custom_title=ep_caption,
+                preset=settings.default_quality_preset,
+                translate_sub=settings.auto_translate_subtitles,
+                playlist_item=ep_num,
+            )
+            results.append(res)
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            yt_dlp.utils.DownloadError,
+            TelegramAPIError,
+        ) as exc:
+            logger.warning("Episode %s skipped for '%s': %s", ep_num, s_name, exc)
+            if "registered users" in str(exc).lower() or "403" in str(exc):
+                break
+    return results
 
 
 async def run_trending_sync(
@@ -499,7 +549,7 @@ async def run_trending_sync(
     settings: Settings,
     limit: int | None = None,
 ) -> list[IngestResult]:
-    """Discover top-rated movies/anime/new episodes across sites, skip duplicates, and ingest."""
+    """Discover top-rated movies/anime/missing episodes across sites and ingest cleanly."""
     batch_limit = limit or settings.auto_trending_batch
     candidates = await discover_trending_items(settings, limit=batch_limit * 3)
     ingested: list[IngestResult] = []
@@ -508,46 +558,60 @@ async def run_trending_sync(
             break
 
         parsed = parse_movie_metadata(cand.formatted_caption, None)
-        target_playlist_item = 1
-        target_caption = cand.formatted_caption
-
         if parsed.content_type == "series" and parsed.series_name:
-            existing_eps = await db.list_series_episodes(parsed.series_name)
-            if existing_eps:
-                next_ep = max((ep.episode or 1) for ep in existing_eps) + 1
-                if "bilibili.tv/id/play/" not in cand.url:
-                    continue
-                has_next = await asyncio.to_thread(_sync_has_playlist_item, cand.url, next_ep)
-                if not has_next:
-                    continue
-                target_playlist_item = next_ep
-                ep_title = format_episode_title(parsed.series_name, 1, next_ep)
-                year_part = f" ({parsed.year})" if parsed.year else ""
-                genre_part = parsed.genre or "Anime"
-                qual_part = parsed.quality or "1080p"
-                target_caption = f"{ep_title}{year_part} | {genre_part} | {qual_part}"
+            if "bilibili.tv/id/play/" in cand.url:
+                remaining = batch_limit - len(ingested)
+                ep_results = await ingest_series_episodes(
+                    bot=bot,
+                    db=db,
+                    settings=settings,
+                    url=cand.url,
+                    series_caption=cand.formatted_caption,
+                    max_episodes=min(12, remaining + 6),
+                )
+                ingested.extend(ep_results[:remaining])
+            else:
+                existing_eps = await db.list_series_episodes(parsed.series_name)
+                if not existing_eps:
+                    try:
+                        res = await ingest_url_to_channel(
+                            bot=bot,
+                            db=db,
+                            settings=settings,
+                            url=cand.url,
+                            custom_title=cand.formatted_caption,
+                            preset=settings.default_quality_preset,
+                            translate_sub=settings.auto_translate_subtitles,
+                        )
+                        ingested.append(res)
+                    except (
+                        RuntimeError,
+                        OSError,
+                        ValueError,
+                        yt_dlp.utils.DownloadError,
+                        TelegramAPIError,
+                    ) as exc:
+                        logger.warning("Trending ingest skipped for '%s': %s", cand.title, exc)
         else:
             if await db.movie_exists_by_title(cand.title):
                 continue
-
-        try:
-            res = await ingest_url_to_channel(
-                bot=bot,
-                db=db,
-                settings=settings,
-                url=cand.url,
-                custom_title=target_caption,
-                preset=settings.default_quality_preset,
-                translate_sub=settings.auto_translate_subtitles,
-                playlist_item=target_playlist_item,
-            )
-            ingested.append(res)
-        except (
-            RuntimeError,
-            OSError,
-            ValueError,
-            yt_dlp.utils.DownloadError,
-            TelegramAPIError,
-        ) as exc:
-            logger.warning("Trending ingest skipped for '%s': %s", cand.title, exc)
+            try:
+                res = await ingest_url_to_channel(
+                    bot=bot,
+                    db=db,
+                    settings=settings,
+                    url=cand.url,
+                    custom_title=cand.formatted_caption,
+                    preset=settings.default_quality_preset,
+                    translate_sub=settings.auto_translate_subtitles,
+                )
+                ingested.append(res)
+            except (
+                RuntimeError,
+                OSError,
+                ValueError,
+                yt_dlp.utils.DownloadError,
+                TelegramAPIError,
+            ) as exc:
+                logger.warning("Trending ingest skipped for '%s': %s", cand.title, exc)
     return ingested

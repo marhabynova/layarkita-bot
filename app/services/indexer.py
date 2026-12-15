@@ -106,6 +106,13 @@ def parse_movie_metadata(caption: str | None, file_name: str | None) -> ParsedMo
             quality = q_match.group(1).upper() if q_match else None
 
         season, episode, clean_series = _extract_season_episode(base_title, file_name)
+        if season is None:
+            m_s = _SEASON_ONLY_RE.search(base_title)
+            if m_s:
+                season = int(m_s.group(1))
+                clean_series = re.sub(
+                    r"\s+", " ", _SEASON_ONLY_RE.sub(" ", clean_series)
+                ).strip(" -—–•:|")
         genre_lower = (genre or "").lower()
         is_series = (
             explicit_type == "series"

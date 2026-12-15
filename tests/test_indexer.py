@@ -38,3 +38,12 @@ def test_parse_series_and_episode() -> None:
     assert parsed.episode == 2
     assert parsed.title == "Solo Leveling — S1 • Eps 02"
     assert parsed.year == 2024
+
+
+def test_parse_season_in_title() -> None:
+    parsed = parse_movie_metadata("Black Clover Season 2 (2026) | Anime, Action | 1080p", None)
+    assert parsed.content_type == "series"
+    assert parsed.series_name == "Black Clover"
+    assert parsed.season == 2
+    assert parsed.episode == 1
+    assert parsed.title == "Black Clover — S2 • Eps 01"

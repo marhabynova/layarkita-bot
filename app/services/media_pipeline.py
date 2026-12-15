@@ -498,7 +498,18 @@ async def ingest_url_to_channel(
 
         display_title = custom_title or media.title
         parsed = parse_movie_metadata(display_title, media.video_path.name)
-        quality_tag = "1080P" if active_preset == "upscale_1080p" else (parsed.quality or "HD")
+        width, height, probed_dur = await probe_video_dimensions(output_video)
+        duration_final = probed_dur or media.duration_sec or None
+        if height and height >= 1000:
+            quality_tag = "1080P"
+        elif height and height >= 700:
+            quality_tag = "720P"
+        elif height and height >= 520:
+            quality_tag = "540P"
+        elif height:
+            quality_tag = f"{height}P"
+        else:
+            quality_tag = parsed.quality or "HD"
 
         tags: list[str] = ["#Series" if parsed.content_type == "series" else "#Film"]
         if parsed.genre:
@@ -515,9 +526,6 @@ async def ingest_url_to_channel(
         type_str = f" | {parsed.content_type.upper()}"
         header_line = f"{parsed.title}{year_str}{genre_str} | {quality_tag}{type_str}"
         channel_caption = f"{header_line}\n{' '.join(tags)}".strip()
-
-        width, height, probed_dur = await probe_video_dimensions(output_video)
-        duration_final = probed_dur or media.duration_sec or None
 
         sent = await bot.send_video(
             chat_id=settings.storage_channel_id,
