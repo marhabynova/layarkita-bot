@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 import yt_dlp
 from aiogram import Bot
 from aiogram.types import FSInputFile
+from curl_cffi import requests as creq
+from curl_cffi.requests.exceptions import RequestException
 
 from app.config import Settings
 from app.db.base import Database
@@ -83,6 +85,46 @@ def validate_public_http_url(url: str) -> str:
             raise ValueError("Akses ke IP privat/internal/metadata diblokir.")
 
     return url.strip()
+
+
+def _fetch_bstation_subtitle(
+    ep_id: str, work_dir: Path, target_lang: str = "id"
+) -> tuple[Path | None, str | None]:
+    """Fetch official subtitle (.ass/.srt) from Bstation subtitle API when yt-dlp omits it."""
+    if not ep_id:
+        return None, None
+    api_url = (
+        "https://api.bilibili.tv/intl/gateway/web/v2/subtitle"
+        f"?s_locale=id_ID&platform=web&episode_id={ep_id}"
+    )
+    try:
+        resp = creq.get(api_url, impersonate="chrome", timeout=10)
+        if resp.status_code != 200:
+            return None, None
+        subs = (resp.json().get("data") or {}).get("subtitles") or []
+        if not subs:
+            return None, None
+        chosen = next(
+            (s for s in subs if str(s.get("lang_key") or "").lower() == target_lang.lower()),
+            None,
+        ) or next(
+            (s for s in subs if str(s.get("lang_key") or "").lower() == "en"),
+            subs[0],
+        )
+        sub_url = str(chosen.get("url") or "").strip()
+        lang_key = str(chosen.get("lang_key") or "en").lower()
+        if not sub_url.startswith(("http://", "https://")):
+            return None, None
+        sub_resp = creq.get(sub_url, impersonate="chrome", timeout=10)
+        if sub_resp.status_code != 200 or not sub_resp.content:
+            return None, None
+        ext = "ass" if ".ass" in sub_url.lower() else "srt"
+        out_path = work_dir / f"bstation.{lang_key}.{ext}"
+        out_path.write_bytes(sub_resp.content)
+        return out_path, lang_key
+    except (RequestException, OSError, ValueError) as exc:
+        logger.warning("Bstation subtitle fetch failed for ep %s: %s", ep_id, exc)
+        return None, None
 
 
 def _sync_ytdlp_download(
@@ -179,6 +221,12 @@ def _sync_ytdlp_download(
             sub_path = candidate
             sub_lang = "en"
             break
+
+    if sub_path is None and not skip_subtitles and "bilibili.tv" in url.lower():
+        ep_id = str(info.get("id") or "").strip()
+        sub_path, sub_lang = _fetch_bstation_subtitle(
+            ep_id, work_dir, target_lang=settings.target_subtitle_lang
+        )
 
     return DownloadedMedia(
         video_path=filename,
@@ -325,6 +373,16 @@ def _calc_fit_profile(dur_sec: int) -> tuple[int, int, int]:
     return video_kbps, audio_kbps, target_w
 
 
+def _subtitle_vf_filter(subtitle_path: Path | None) -> str | None:
+    """Build libass hard-burn filter expression so subtitles always show on Telegram."""
+    if not subtitle_path or not subtitle_path.exists():
+        return None
+    escaped = str(subtitle_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    if subtitle_path.suffix.lower() == ".ass":
+        return f"ass='{escaped}'"
+    return f"subtitles='{escaped}'"
+
+
 def _build_hq_fit_cmd(
     src_path: Path,
     out_path: Path,
@@ -332,55 +390,63 @@ def _build_hq_fit_cmd(
     subtitle_path: Path | None = None,
     upscale: bool = False,
 ) -> list[str]:
-    """Build high-efficiency libx264 medium-preset command with bitrate-matched resolution."""
+    """Build high-efficiency libx264 medium-preset command with bitrate-matched resolution & hard-subs."""
     video_kbps, audio_kbps, target_w = _calc_fit_profile(dur_sec)
     scale_expr = (
         f"scale={target_w}:-2:flags=lanczos"
         if upscale
         else f"scale='min({target_w},iw)':-2:flags=lanczos"
     )
-    vf = f"hqdn3d=1.0:1.0:4:4,{scale_expr},unsharp=5:5:0.45:3:3:0.25"
-    cmd = ["ffmpeg", "-y", "-i", str(src_path)]
-    if subtitle_path and subtitle_path.exists():
-        cmd.extend(["-i", str(subtitle_path), "-map", "0:v:0", "-map", "0:a:0?", "-map", "1:0"])
-    else:
-        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
-    cmd.extend(
-        [
-            "-dn",
-            "-vf",
-            vf,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-profile:v",
-            "high",
-            "-pix_fmt",
-            "yuv420p",
-            "-bf",
-            "3",
-            "-refs",
-            "3",
-            "-rc-lookahead",
-            "30",
-            "-aq-mode",
-            "2",
-            "-b:v",
-            f"{video_kbps}k",
-            "-maxrate",
-            f"{int(video_kbps * 1.15)}k",
-            "-bufsize",
-            f"{video_kbps * 2}k",
-            "-c:a",
-            "aac",
-            "-b:a",
-            f"{audio_kbps}k",
-        ]
-    )
-    if subtitle_path and subtitle_path.exists():
-        cmd.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=ind"])
-    cmd.extend(["-map_metadata", "-1", "-movflags", "+faststart", str(out_path)])
+    vf_parts = ["hqdn3d=1.0:1.0:4:4", scale_expr, "unsharp=5:5:0.45:3:3:0.25"]
+    sub_vf = _subtitle_vf_filter(subtitle_path)
+    if sub_vf:
+        vf_parts.append(sub_vf)
+    vf = ",".join(vf_parts)
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-dn",
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-profile:v",
+        "high",
+        "-pix_fmt",
+        "yuv420p",
+        "-bf",
+        "3",
+        "-refs",
+        "3",
+        "-rc-lookahead",
+        "30",
+        "-aq-mode",
+        "2",
+        "-b:v",
+        f"{video_kbps}k",
+        "-maxrate",
+        f"{int(video_kbps * 1.15)}k",
+        "-bufsize",
+        f"{video_kbps * 2}k",
+        "-c:a",
+        "aac",
+        "-b:a",
+        f"{audio_kbps}k",
+        "-map_metadata",
+        "-1",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
     return cmd
 
 
@@ -431,12 +497,15 @@ async def ingest_url_to_channel(
 
         is_dub = dub_indo_hint or is_dub_indo(media.title)
         final_sub = None if is_dub else media.subtitle_path
+        if not is_dub and final_sub is None and "bilibili.tv" in safe_url.lower():
+            raise ValueError("Subtitle Indonesia tidak ditemukan untuk episode Bstation ini.")
         translated_flag = False
         if (
             not is_dub
             and should_translate
             and final_sub is not None
             and media.subtitle_lang != settings.target_subtitle_lang
+            and final_sub.suffix.lower() in (".srt", ".vtt")
         ):
             translated_srt = work_dir / f"translated.{settings.target_subtitle_lang}.srt"
             final_sub = await translate_subtitle_file(
