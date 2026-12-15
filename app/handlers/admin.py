@@ -4,10 +4,10 @@ import asyncio
 import logging
 from html import escape
 
-from aiogram import Bot, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import ChatMemberUpdated, Message
 
 from app.config import Settings
 from app.db.base import Database
@@ -23,6 +23,41 @@ _VIDEO_EXTENSIONS = (".mp4", ".mkv", ".avi", ".mov", ".webm")
 
 def _is_admin(message: Message, settings: Settings) -> bool:
     return bool(message.from_user and message.from_user.id in settings.admin_ids)
+
+
+@router.my_chat_member()
+async def on_bot_channel_status(
+    event: ChatMemberUpdated, bot: Bot, settings: Settings
+) -> None:
+    """Log & notify admin whenever the bot is added/promoted in a channel."""
+    if event.chat.type != "channel":
+        return
+    status = event.new_chat_member.status
+    logger.info("Bot channel membership update: %s (%s) -> %s", event.chat.title, event.chat.id, status)
+    if status == "administrator" and settings.admin_ids:
+        try:
+            await bot.send_message(
+                settings.admin_ids[0],
+                f"📢 Channel terdeteksi:\n<b>{escape(event.chat.title or 'Tanpa Nama')}</b>\n"
+                f"ID: <code>{event.chat.id}</code>",
+                parse_mode="HTML",
+            )
+        except TelegramAPIError:
+            pass
+
+
+@router.message(F.forward_from_chat)
+async def on_admin_forward_channel(message: Message, settings: Settings) -> None:
+    """Reveal forwarded channel ID to admin for quick 11-channel setup."""
+    if not _is_admin(message, settings) or not message.forward_from_chat:
+        return
+    ch = message.forward_from_chat
+    if ch.type == "channel":
+        await message.answer(
+            f"📢 <b>Channel Terdeteksi:</b> {escape(ch.title or 'Tanpa Nama')}\n"
+            f"ID: <code>{ch.id}</code>",
+            parse_mode="HTML",
+        )
 
 
 @router.channel_post()
