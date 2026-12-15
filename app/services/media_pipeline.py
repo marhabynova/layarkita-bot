@@ -7,6 +7,7 @@ import logging
 import re
 import shutil
 import socket
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -209,7 +210,11 @@ def build_ffmpeg_args(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "medium",
+                "-profile:v",
+                "high",
+                "-pix_fmt",
+                "yuv420p",
                 "-crf",
                 "20",
                 "-af",
@@ -228,7 +233,11 @@ def build_ffmpeg_args(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "medium",
+                "-profile:v",
+                "high",
+                "-pix_fmt",
+                "yuv420p",
                 "-crf",
                 "20",
                 "-af",
@@ -399,7 +408,16 @@ async def ingest_url_to_channel(
         if dub_indo_hint
         else (settings.auto_translate_subtitles if translate_sub is None else translate_sub)
     )
-    work_dir = Path(settings.temp_download_dir) / uuid.uuid4().hex
+    temp_root = Path(settings.temp_download_dir)
+    temp_root.mkdir(parents=True, exist_ok=True)
+    now_ts = time.time()
+    for child in temp_root.iterdir():
+        if child.is_dir() and (now_ts - child.stat().st_mtime) > 3600:
+            shutil.rmtree(child, ignore_errors=True)
+    if shutil.disk_usage(temp_root).free < 1_500_000_000:
+        raise RuntimeError("Ruang disk sementara rendah (<1.5 GB); lewati unduhan.")
+
+    work_dir = temp_root / uuid.uuid4().hex
 
     try:
         media = await asyncio.to_thread(
@@ -450,6 +468,7 @@ async def ingest_url_to_channel(
                 upscale=True,
             )
             await run_ffmpeg(hd_cmd)
+            media.video_path.unlink(missing_ok=True)
             active_preset = "upscale_1080p"
         else:
             if needs_hd_upscale:
@@ -463,6 +482,7 @@ async def ingest_url_to_channel(
             if active_preset != "fast" or final_sub is not None:
                 args = build_ffmpeg_args(media.video_path, output_video, active_preset, final_sub)
                 await run_ffmpeg(args)
+                media.video_path.unlink(missing_ok=True)
             else:
                 output_video = media.video_path
 
@@ -473,6 +493,7 @@ async def ingest_url_to_channel(
             dur = max(1, real_dur or dur_est)
             fit_cmd = _build_hq_fit_cmd(output_video, compressed_video, dur, upscale=False)
             await run_ffmpeg(fit_cmd)
+            output_video.unlink(missing_ok=True)
             output_video = compressed_video
 
         display_title = custom_title or media.title

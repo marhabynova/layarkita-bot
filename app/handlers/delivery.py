@@ -46,6 +46,28 @@ _PLATFORM_LABELS: dict[str, str] = {
     "tokopedia": "Promo Tokopedia",
     "telegram": "Partner Telegram",
 }
+_FOOTER_ROTATE_IDX = 0
+
+
+async def _pick_footer_product(db: Database):
+    """Rotate video footer promos evenly across all active affiliate platforms."""
+    global _FOOTER_ROTATE_IDX
+    products = await db.list_affiliate_products(active_only=True)
+    if not products:
+        return None
+    by_plat: dict[str, list] = {}
+    for p in sorted(products, key=lambda x: x.id):
+        by_plat.setdefault(p.platform.lower(), []).append(p)
+    ordered = []
+    buckets = list(by_plat.values())
+    max_len = max((len(b) for b in buckets), default=0)
+    for i in range(max_len):
+        for b in buckets:
+            if i < len(b):
+                ordered.append(b[i])
+    chosen = ordered[_FOOTER_ROTATE_IDX % len(ordered)]
+    _FOOTER_ROTATE_IDX = (_FOOTER_ROTATE_IDX + 1) % len(ordered)
+    return chosen
 
 
 async def _build_promo_markup(
@@ -84,7 +106,7 @@ async def _build_promo_markup(
             )
 
     if settings.video_footer_promo:
-        product = await db.get_random_affiliate_product()
+        product = await _pick_footer_product(db)
         if product:
             prefix = _PLATFORM_LABELS.get(product.platform.lower(), "Promo Partner")
             short_name = product.product_name[:24]
