@@ -15,6 +15,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    MessageOriginChannel,
 )
 
 from app.config import Settings
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 router = Router(name="admin")
 
 _VIDEO_EXTENSIONS = (".mp4", ".mkv", ".avi", ".mov", ".webm")
+_NOTIFIED_UNBOUND_CHANNELS: set[int] = set()
 
 
 def _is_admin(message: Message, settings: Settings) -> bool:
@@ -94,13 +96,17 @@ async def on_bot_channel_status(
             )
 
 
-@router.message(F.forward_from_chat)
+@router.message(F.forward_origin | F.forward_from_chat)
 async def on_admin_forward_channel(message: Message, settings: Settings) -> None:
     """Show 1-click category setup buttons when admin forwards any channel message."""
-    if not _is_admin(message, settings) or not message.forward_from_chat:
+    if not _is_admin(message, settings):
         return
-    ch = message.forward_from_chat
-    if ch.type == "channel":
+    ch = None
+    if isinstance(message.forward_origin, MessageOriginChannel):
+        ch = message.forward_origin.chat
+    elif message.forward_from_chat and message.forward_from_chat.type == "channel":
+        ch = message.forward_from_chat
+    if ch is not None:
         await message.answer(
             f"📢 <b>Channel Terdeteksi:</b> {escape(ch.title or 'Tanpa Nama')}\n"
             f"ID: <code>{ch.id}</code>\n\n"
@@ -146,51 +152,81 @@ async def cb_bind_channel_category(
         )
 
 
+async def _resolve_chat_ref(bot: Bot, ref: str) -> int:
+    clean = ref.strip()
+    if clean.startswith("https://t.me/"):
+        slug = clean.removeprefix("https://t.me/").strip("/")
+        if not slug.startswith("+") and "/" not in slug:
+            clean = f"@{slug}"
+    if clean.startswith("@"):
+        chat = await bot.get_chat(clean)
+        return int(chat.id)
+    return int(clean)
+
+
 @router.message(Command("setupchannels"))
 async def cmd_setup_channels_bulk(
     message: Message, bot: Bot, settings: Settings
 ) -> None:
-    """Bulk configure channels: /setupchannels -1001,-1002,... or /setupchannels anime:-1001,drakor:-1002."""
+    """Bulk configure channels by IDs or @usernames."""
     if not _is_admin(message, settings):
         return
     raw = (message.text or "").split(maxsplit=1)
     if len(raw) < 2:
         cats_list = ", ".join(c.key for c in CHANNEL_CATEGORIES)
         await message.answer(
-            "Kirim daftar ID channel dipisah koma (atau format <code>kategori:id</code>):\n"
-            f"Urutan kategori: <code>{cats_list}</code>\n\n"
-            "Atau lebih mudah: <b>forward 1 pesan dari tiap channel ke bot ini</b>, lalu tinggal klik kategorinya.",
+            "Kirim daftar ID / @username channel dipisah koma atau baris baru:\n"
+            f"Urutan 11 kategori: <code>{cats_list}</code>\n\n"
+            "Contoh: <code>/setupchannels -1001,-1002,...</code> atau <code>anime:@ch1,drakor:@ch2</code>\n\n"
+            "Jika Restrict Saving Content sudah aktif (tidak bisa forward), cukup ketik "
+            "<code>.</code> di masing-masing channel agar bot langsung deteksi otomatis.",
             parse_mode="HTML",
         )
         return
 
     tokens = [t.strip() for t in raw[1].replace("\n", ",").split(",") if t.strip()]
-    pairs: list[tuple[str, int]] = []
+    pairs: list[tuple[str, str]] = []
     for idx, tok in enumerate(tokens):
-        if ":" in tok:
+        if ":" in tok and not tok.startswith("https:"):
             k, v = tok.split(":", 1)
-            pairs.append((k.strip().lower(), int(v.strip())))
+            pairs.append((k.strip().lower(), v.strip()))
         elif idx < len(CHANNEL_CATEGORIES):
-            pairs.append((CHANNEL_CATEGORIES[idx].key, int(tok)))
+            pairs.append((CHANNEL_CATEGORIES[idx].key, tok))
 
     ok_lines: list[str] = []
-    for cat_key, cid in pairs:
+    for cat_key, ref in pairs:
         try:
+            cid = await _resolve_chat_ref(bot, ref)
             cat = await apply_channel_profile(bot, cid, cat_key)
             settings.category_channels[cat_key] = cid
             ok_lines.append(f"✅ {cat.title} (<code>{cid}</code>)")
         except (TelegramAPIError, KeyError, ValueError) as exc:
-            ok_lines.append(f"❌ {cat_key} (<code>{cid}</code>): {escape(str(exc))}")
+            ok_lines.append(f"❌ {cat_key} (<code>{escape(ref)}</code>): {escape(str(exc))}")
     _save_category_channels_to_env(settings.category_channels)
     await message.answer("\n".join(ok_lines) or "Tidak ada channel diproses.", parse_mode="HTML")
 
 
 @router.channel_post()
 async def auto_index_channel_post(
-    message: Message, db: Database, settings: Settings
+    message: Message, bot: Bot, db: Database, settings: Settings
 ) -> None:
-    """Automatically index videos uploaded or forwarded to any Layarkita Vault Channel."""
+    """Detect unbound channels or index videos uploaded to Layarkita Vault Channels."""
     if message.chat.id not in settings.all_storage_channel_ids:
+        is_ping = bool(message.text and message.text.strip() in (".", "/bind", "/setup"))
+        if is_ping:
+            with suppress(TelegramAPIError):
+                await message.delete()
+        if settings.admin_ids and (is_ping or message.chat.id not in _NOTIFIED_UNBOUND_CHANNELS):
+            _NOTIFIED_UNBOUND_CHANNELS.add(message.chat.id)
+            with suppress(TelegramAPIError):
+                await bot.send_message(
+                    settings.admin_ids[0],
+                    f"📢 Channel terdeteksi: <b>{escape(message.chat.title or 'Tanpa Nama')}</b>\n"
+                    f"ID: <code>{message.chat.id}</code>\n\n"
+                    "Pilih kategori untuk otomatis pasang <b>Nama + Deskripsi + Logo</b>:",
+                    reply_markup=_channel_bind_keyboard(message.chat.id, settings),
+                    parse_mode="HTML",
+                )
         return
 
     file_id: str | None = None

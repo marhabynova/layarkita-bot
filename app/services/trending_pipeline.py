@@ -227,66 +227,36 @@ async def _discover_top_anime_bstation(limit: int = 8) -> list[TrendingCandidate
 
 
 async def _discover_box_office_movies(limit: int = 6) -> list[TrendingCandidate]:
-    """Discover full-length (>=50m) famous Box Office & Action/Horror movies via TMDB + Dailymotion."""
+    """Discover high-rated movies/OVA on Bstation (skipping unsubtitled long Dailymotion spam)."""
     candidates: list[TrendingCandidate] = []
     seen: set[str] = set()
-    targets: list[tuple[str, str]] = list(_TOP_BOX_OFFICE_SEEDS)
-
     try:
         async with AsyncSession(impersonate="chrome") as session:
-            # Prepend live popular movie titles from TMDB public web page
-            try:
-                t_resp = await session.get(_TMDB_WEB_POPULAR_URL, timeout=8)
-                if t_resp.status_code == 200:
-                    live_titles = re.findall(
-                        r'alt="([^"]{3,55})"[^>]*class="poster', t_resp.text
-                    )
-                    for lt in reversed(live_titles[:8]):
-                        clean_lt = html.unescape(lt).strip()
-                        if clean_lt:
-                            targets.insert(0, (clean_lt, "Box Office, Action"))
-            except _NET_ERRS as exc:
-                logger.debug("TMDB live web scrape skipped: %s", exc)
-
-            for movie_name, genre_str in targets:
+            for movie_name, genre_str in _TOP_BOX_OFFICE_SEEDS:
                 if len(candidates) >= limit:
                     break
                 if movie_name.lower() in seen:
                     continue
-                q = quote_plus(f"{movie_name} sub indo")
-                dm_url = (
-                    "https://api.dailymotion.com/videos"
-                    f"?search={q}&sort=relevance"
-                    "&longer_than=50&shorter_than=135"
-                    "&limit=6&fields=id,title,duration,url"
-                )
                 try:
-                    resp = await session.get(dm_url, timeout=8)
-                    if resp.status_code != 200:
+                    b_resp = await session.get(
+                        f"{_BSTATION_SEARCH_URL}{quote_plus(movie_name)}", timeout=7
+                    )
+                    if b_resp.status_code != 200:
                         continue
-                    for item in resp.json().get("list") or []:
-                        v_title = str(item.get("title") or "").strip()
-                        v_url = str(item.get("url") or "").strip()
-                        dur = item.get("duration")
-                        if (
-                            not v_title
-                            or not v_url
-                            or _is_trailer_or_junk(v_title, dur)
-                            or not _title_matches_query(v_title, movie_name)
-                        ):
-                            continue
-                        clean_t = _TRAILING_YEAR_RE.sub("", movie_name).strip() or movie_name
-                        seen.add(clean_t.lower())
-                        candidates.append(
-                            TrendingCandidate(
-                                url=v_url,
-                                title=clean_t,
-                                formatted_caption=f"{clean_t} | {genre_str} | 720p",
-                            )
+                    pids = re.findall(r"/id/play/(\d+)", b_resp.text)
+                    if not pids:
+                        continue
+                    clean_t = _TRAILING_YEAR_RE.sub("", movie_name).strip() or movie_name
+                    seen.add(clean_t.lower())
+                    candidates.append(
+                        TrendingCandidate(
+                            url=f"https://www.bilibili.tv/id/play/{pids[0]}",
+                            title=clean_t,
+                            formatted_caption=f"{clean_t} | {genre_str} | 720p",
                         )
-                        break
+                    )
                 except _NET_ERRS as exc:
-                    logger.debug("Box office search failed for %s: %s", movie_name, exc)
+                    logger.debug("Bstation movie search failed for %s: %s", movie_name, exc)
     except _NET_ERRS as exc:
         logger.warning("Box office discovery failed: %s", exc)
     return candidates

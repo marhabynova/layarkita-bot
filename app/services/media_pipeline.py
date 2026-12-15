@@ -560,8 +560,10 @@ async def ingest_url_to_channel(
 
         is_dub = dub_indo_hint or is_dub_indo(media.title)
         final_sub = None if is_dub else media.subtitle_path
-        if not is_dub and final_sub is None and "bilibili.tv" in safe_url.lower():
-            raise ValueError("Subtitle Indonesia tidak ditemukan untuk episode Bstation ini.")
+        if not is_dub and final_sub is None:
+            raise ValueError(
+                "Subtitle Indonesia/EN tidak ditemukan (ditolak agar tidak upload video tanpa sub)."
+            )
         translated_flag = False
         if (
             not is_dub
@@ -583,6 +585,16 @@ async def ingest_url_to_channel(
         _, src_h, src_dur = await probe_video_dimensions(media.video_path)
         dur_est = max(1, src_dur or media.duration_sec or 120)
         needs_hd_upscale = active_preset == "fast" and src_h is not None and src_h < 720
+        est_video_kbps, _, _ = _calc_fit_profile(dur_est)
+        if est_video_kbps < 130 and (
+            media.video_path.stat().st_size > max_tg_bytes
+            or needs_hd_upscale
+            or final_sub is not None
+        ):
+            raise ValueError(
+                f"Durasi {dur_est}s terlalu panjang untuk batas 50MB Bot API "
+                f"(bitrate {est_video_kbps}kbps akan pecah); lewati."
+            )
 
         # For longer videos (>15m) needing sub-HD upscale or >46 MiB fit, run 2-pass VBR (<46 MiB)
         if needs_hd_upscale and dur_est > 900:

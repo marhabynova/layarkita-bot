@@ -119,6 +119,12 @@ async def lifespan(app: FastAPI):
         await asyncio.sleep(15)
         while True:
             try:
+                if not settings.category_channels:
+                    logger.info(
+                        "Auto-trending paused: CATEGORY_CHANNELS belum diset; menunggu bind 11 channel."
+                    )
+                    await asyncio.sleep(300)
+                    continue
                 await run_trending_sync(bot, db, settings)
                 await asyncio.sleep(interval_sec)
             except asyncio.CancelledError:
@@ -138,11 +144,11 @@ async def lifespan(app: FastAPI):
         await bot.set_webhook(
             url=webhook_endpoint,
             secret_token=settings.webhook_secret,
-            drop_pending_updates=True,
+            drop_pending_updates=False,
         )
         logger.info("Bot started in WEBHOOK mode.")
     else:
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
         polling_task = asyncio.create_task(
             dp.start_polling(bot, handle_signals=False)
         )
