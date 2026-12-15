@@ -140,12 +140,13 @@ def _sync_ytdlp_download(
 
     ydl_opts: dict[str, object] = {
         "format": (
-            "bestvideo[height<=720][filesize<44M]+bestaudio"
-            "/best[height<=720][filesize<46M]"
+            "bestvideo[height<=720][height>=720]+bestaudio"
+            "/best[height<=720][height>=720]"
+            "/bestvideo[height<=1080][height>=720]+bestaudio"
             "/bestvideo[height<=720]+bestaudio"
             "/best[height<=720]"
-            "/bestvideo[height<=480]+bestaudio"
-            "/best[height<=480]/bestvideo+bestaudio/best"
+            "/bestvideo[height>=480]+bestaudio"
+            "/best[height>=480]/bestvideo+bestaudio/best"
         ),
         "max_filesize": 450 * 1024 * 1024,
         "playlist_items": str(max(1, playlist_item)),
@@ -357,16 +358,16 @@ async def run_ffmpeg(args: list[str]) -> None:
 
 
 def _calc_fit_profile(dur_sec: int) -> tuple[int, int, int]:
-    """Compute (video_kbps, audio_kbps, target_width) so output fits <47MB without macroblocking."""
+    """Compute (video_kbps, audio_kbps, target_width) for 2-pass VBR <47MB without macroblocking."""
     dur = max(1, dur_sec)
-    total_kbps = max(96, int((44 * 8 * 1024) / dur))
-    audio_kbps = 48 if total_kbps < 180 else (64 if total_kbps < 320 else 96)
-    video_kbps = max(64, total_kbps - audio_kbps)
-    if video_kbps >= 450:
+    total_kbps = max(110, int((44.5 * 8 * 1024) / dur))
+    audio_kbps = 48 if total_kbps < 200 else (64 if total_kbps < 350 else 96)
+    video_kbps = max(80, total_kbps - audio_kbps)
+    if video_kbps >= 320:
         target_w = 1280
-    elif video_kbps >= 260:
+    elif video_kbps >= 180:
         target_w = 960
-    elif video_kbps >= 150:
+    elif video_kbps >= 120:
         target_w = 854
     else:
         target_w = 640
@@ -383,36 +384,42 @@ def _subtitle_vf_filter(subtitle_path: Path | None) -> str | None:
     return f"subtitles='{escaped}'"
 
 
-def _build_hq_fit_cmd(
+def _detect_x264_tune(hint: str | None) -> str:
+    """Select animation or film x264 tune based on title/genre metadata."""
+    lower = (hint or "").lower()
+    if any(k in lower for k in ("anime", "donghua", "animation")):
+        return "animation"
+    return "film"
+
+
+def _build_hq_fit_2pass_cmds(
     src_path: Path,
     out_path: Path,
     dur_sec: int,
+    passlog_prefix: Path,
     subtitle_path: Path | None = None,
     upscale: bool = False,
-) -> list[str]:
-    """Build high-efficiency libx264 medium-preset command with bitrate-matched resolution & hard-subs."""
+    src_height: int | None = None,
+    tune_hint: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Build 2-pass VBR libx264 medium-preset commands with CAS sharpening & hard-subs."""
     video_kbps, audio_kbps, target_w = _calc_fit_profile(dur_sec)
     scale_expr = (
         f"scale={target_w}:-2:flags=lanczos"
         if upscale
         else f"scale='min({target_w},iw)':-2:flags=lanczos"
     )
-    vf_parts = ["hqdn3d=1.0:1.0:4:4", scale_expr, "unsharp=5:5:0.45:3:3:0.25"]
+    vf_parts: list[str] = []
+    if src_height is not None and src_height < 720:
+        vf_parts.append("hqdn3d=0.6:0.6:3:3")
+    vf_parts.extend([scale_expr, "cas=strength=0.35"])
     sub_vf = _subtitle_vf_filter(subtitle_path)
     if sub_vf:
         vf_parts.append(sub_vf)
     vf = ",".join(vf_parts)
+    tune = _detect_x264_tune(tune_hint)
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(src_path),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-dn",
+    common_v = [
         "-vf",
         vf,
         "-c:v",
@@ -423,20 +430,55 @@ def _build_hq_fit_cmd(
         "high",
         "-pix_fmt",
         "yuv420p",
+        "-tune",
+        tune,
         "-bf",
-        "3",
+        "4",
         "-refs",
-        "3",
+        "4",
         "-rc-lookahead",
-        "30",
+        "40",
         "-aq-mode",
-        "2",
+        "3",
         "-b:v",
         f"{video_kbps}k",
         "-maxrate",
-        f"{int(video_kbps * 1.15)}k",
+        f"{int(video_kbps * 1.5)}k",
         "-bufsize",
         f"{video_kbps * 2}k",
+        "-passlogfile",
+        str(passlog_prefix),
+    ]
+    pass1_cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-dn",
+        *common_v,
+        "-pass",
+        "1",
+        "-f",
+        "mp4",
+        "/dev/null",
+    ]
+    pass2_cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-dn",
+        *common_v,
+        "-pass",
+        "2",
         "-c:a",
         "aac",
         "-b:a",
@@ -447,7 +489,26 @@ def _build_hq_fit_cmd(
         "+faststart",
         str(out_path),
     ]
-    return cmd
+    return pass1_cmd, pass2_cmd
+
+
+def _build_hq_fit_cmd(
+    src_path: Path,
+    out_path: Path,
+    dur_sec: int,
+    subtitle_path: Path | None = None,
+    upscale: bool = False,
+) -> list[str]:
+    """Single-pass fallback helper kept for compatibility."""
+    _, pass2_cmd = _build_hq_fit_2pass_cmds(
+        src_path=src_path,
+        out_path=out_path,
+        dur_sec=dur_sec,
+        passlog_prefix=out_path.parent / "ffmpeg2pass",
+        subtitle_path=subtitle_path,
+        upscale=upscale,
+    )
+    return [tok for i, tok in enumerate(pass2_cmd) if tok != "-pass" and (i == 0 or pass2_cmd[i - 1] != "-pass")]
 
 
 async def ingest_url_to_channel(
@@ -521,22 +582,26 @@ async def ingest_url_to_channel(
         dur_est = max(1, src_dur or media.duration_sec or 120)
         needs_hd_upscale = active_preset == "fast" and src_h is not None and src_h < 720
 
-        # For longer videos (>15m) needing sub-HD upscale, perform single-pass HQ fit (<46 MiB)
+        # For longer videos (>15m) needing sub-HD upscale or >46 MiB fit, run 2-pass VBR (<46 MiB)
         if needs_hd_upscale and dur_est > 900:
             logger.info(
-                "Source %sp (%ss); running single-pass HQ lanczos fit within Telegram limit.",
+                "Source %sp (%ss); running 2-pass VBR HQ lanczos+CAS encode within Telegram limit.",
                 src_h,
                 dur_est,
             )
             output_video = work_dir / "hd_fit.mp4"
-            hd_cmd = _build_hq_fit_cmd(
+            p1, p2 = _build_hq_fit_2pass_cmds(
                 media.video_path,
                 output_video,
                 dur_est,
+                passlog_prefix=work_dir / "ffmpeg2pass",
                 subtitle_path=final_sub,
                 upscale=True,
+                src_height=src_h,
+                tune_hint=custom_title or media.title,
             )
-            await run_ffmpeg(hd_cmd)
+            await run_ffmpeg(p1)
+            await run_ffmpeg(p2)
             media.video_path.unlink(missing_ok=True)
             active_preset = "upscale_1080p"
         else:
@@ -549,19 +614,42 @@ async def ingest_url_to_channel(
 
             output_video = work_dir / "processed.mp4"
             if active_preset != "fast" or final_sub is not None:
-                args = build_ffmpeg_args(media.video_path, output_video, active_preset, final_sub)
-                await run_ffmpeg(args)
+                if media.video_path.stat().st_size > max_tg_bytes or dur_est > 900:
+                    p1, p2 = _build_hq_fit_2pass_cmds(
+                        media.video_path,
+                        output_video,
+                        dur_est,
+                        passlog_prefix=work_dir / "ffmpeg2pass",
+                        subtitle_path=final_sub,
+                        upscale=False,
+                        src_height=src_h,
+                        tune_hint=custom_title or media.title,
+                    )
+                    await run_ffmpeg(p1)
+                    await run_ffmpeg(p2)
+                else:
+                    args = build_ffmpeg_args(media.video_path, output_video, active_preset, final_sub)
+                    await run_ffmpeg(args)
                 media.video_path.unlink(missing_ok=True)
             else:
                 output_video = media.video_path
 
-        # Telegram Bot API upload limit is 50,000,000 bytes; compress if larger than 46 MiB
+        # Telegram Bot API upload limit is 50,000,000 bytes; 2-pass VBR fit if still > 46 MiB
         if output_video.stat().st_size > max_tg_bytes:
             compressed_video = work_dir / "tg_fit.mp4"
             _, _, real_dur = await probe_video_dimensions(output_video)
             dur = max(1, real_dur or dur_est)
-            fit_cmd = _build_hq_fit_cmd(output_video, compressed_video, dur, upscale=False)
-            await run_ffmpeg(fit_cmd)
+            p1, p2 = _build_hq_fit_2pass_cmds(
+                output_video,
+                compressed_video,
+                dur,
+                passlog_prefix=work_dir / "ffmpeg2pass_fit",
+                upscale=False,
+                src_height=src_h,
+                tune_hint=custom_title or media.title,
+            )
+            await run_ffmpeg(p1)
+            await run_ffmpeg(p2)
             output_video.unlink(missing_ok=True)
             output_video = compressed_video
 

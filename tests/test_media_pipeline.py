@@ -6,7 +6,12 @@ import pytest
 
 from app.config import Settings
 from app.services import translator
-from app.services.media_pipeline import _calc_fit_profile, build_ffmpeg_args, is_dub_indo
+from app.services.media_pipeline import (
+    _build_hq_fit_2pass_cmds,
+    _calc_fit_profile,
+    build_ffmpeg_args,
+    is_dub_indo,
+)
 
 
 def test_parse_and_render_srt_and_vtt() -> None:
@@ -62,10 +67,23 @@ def test_is_dub_indo_detection() -> None:
     assert not is_dub_indo("Solo Leveling (2024) | Anime | 1080p")
 
 
-def test_calc_fit_profile_prevents_macroblocking() -> None:
+def test_calc_fit_profile_prevents_macroblocking(tmp_path: Path) -> None:
     # 5-minute clip gets plenty of bitrate -> 1280px HD
     v_short, _, w_short = _calc_fit_profile(300)
-    assert v_short >= 450 and w_short == 1280
-    # 24-minute episode (~200kbps) scales down to 854px instead of starving 1280px
+    assert v_short >= 320 and w_short == 1280
+    # 24-minute episode (~189kbps) gets 960px qHD with 2-pass VBR
     v_ep, _, w_ep = _calc_fit_profile(1440)
-    assert 150 <= v_ep < 260 and w_ep == 854
+    assert 180 <= v_ep < 320 and w_ep == 960
+
+    p1, p2 = _build_hq_fit_2pass_cmds(
+        src_path=tmp_path / "in.mp4",
+        out_path=tmp_path / "out.mp4",
+        dur_sec=1440,
+        passlog_prefix=tmp_path / "pass",
+        src_height=720,
+        tune_hint="Solo Leveling | Anime",
+    )
+    assert "-pass" in p1 and "1" in p1
+    assert "-pass" in p2 and "2" in p2
+    assert "animation" in p2
+    assert any("cas=strength=0.35" in tok and "hqdn3d" not in tok for tok in p2)
