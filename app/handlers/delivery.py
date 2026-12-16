@@ -127,7 +127,7 @@ async def deliver_movie(
     """Send the movie or episode to the user via copy_message or file_id fallback."""
     caption = format_movie_caption(movie)
     reply_markup = await _build_promo_markup(db, settings, movie=movie)
-    source_chat_id = settings.get_target_channel_id(movie.genre, movie.title)
+    source_chat_id = movie.channel_id or settings.get_target_channel_id(movie.genre, movie.title)
     try:
         if source_chat_id and movie.channel_message_id:
             await bot.copy_message(

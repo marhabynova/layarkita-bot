@@ -31,6 +31,7 @@ def _row_to_movie(row: aiosqlite.Row) -> Movie:
         series_name=row["series_name"] if "series_name" in keys else None,
         season=row["season"] if "season" in keys else None,
         episode=row["episode"] if "episode" in keys else None,
+        channel_id=int(row["channel_id"] or 0) if "channel_id" in keys else 0,
     )
 
 
@@ -93,10 +94,12 @@ class SQLiteDatabase(Database):
                 genre TEXT,
                 quality TEXT,
                 file_id TEXT NOT NULL,
-                channel_message_id INTEGER NOT NULL UNIQUE,
+                channel_id INTEGER NOT NULL DEFAULT 0,
+                channel_message_id INTEGER NOT NULL,
                 duration_sec INTEGER NOT NULL DEFAULT 0,
                 views_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                UNIQUE(channel_id, channel_message_id)
             );
 
             CREATE INDEX IF NOT EXISTS idx_movies_title ON movies(title);
@@ -144,6 +147,7 @@ class SQLiteDatabase(Database):
             "ALTER TABLE movies ADD COLUMN series_name TEXT",
             "ALTER TABLE movies ADD COLUMN season INTEGER",
             "ALTER TABLE movies ADD COLUMN episode INTEGER",
+            "ALTER TABLE movies ADD COLUMN channel_id INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 await self.conn.execute(ddl)
@@ -151,6 +155,9 @@ class SQLiteDatabase(Database):
                 pass
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_movies_series ON movies(content_type, series_name)"
+        )
+        await self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_movies_channel_msg ON movies(channel_id, channel_message_id)"
         )
         await self._conn.commit()
 
@@ -187,17 +194,18 @@ class SQLiteDatabase(Database):
         series_name: str | None = None,
         season: int | None = None,
         episode: int | None = None,
+        channel_id: int = 0,
     ) -> int:
         now = datetime.now(UTC).isoformat()
         ctype = "series" if content_type == "series" else "movie"
         await self.conn.execute(
             """
             INSERT INTO movies (
-                title, year, genre, quality, file_id, channel_message_id, duration_sec,
-                created_at, content_type, series_name, season, episode
+                title, year, genre, quality, file_id, channel_id, channel_message_id,
+                duration_sec, created_at, content_type, series_name, season, episode
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(channel_message_id) DO UPDATE SET
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(channel_id, channel_message_id) DO UPDATE SET
                 title = excluded.title,
                 year = excluded.year,
                 genre = excluded.genre,
@@ -215,6 +223,7 @@ class SQLiteDatabase(Database):
                 genre,
                 quality,
                 file_id,
+                channel_id,
                 channel_message_id,
                 duration_sec,
                 now,
@@ -226,7 +235,8 @@ class SQLiteDatabase(Database):
         )
         await self.conn.commit()
         cursor = await self.conn.execute(
-            "SELECT id FROM movies WHERE channel_message_id = ?", (channel_message_id,)
+            "SELECT id FROM movies WHERE channel_id = ? AND channel_message_id = ?",
+            (channel_id, channel_message_id),
         )
         row = await cursor.fetchone()
         return int(row["id"])

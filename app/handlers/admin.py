@@ -64,7 +64,13 @@ def _channel_bind_keyboard(chat_id: int, settings: Settings) -> InlineKeyboardMa
         pair = CHANNEL_CATEGORIES[idx : idx + 2]
         row: list[InlineKeyboardButton] = []
         for cat in pair:
-            mark = "✅ " if settings.category_channels.get(cat.key) == chat_id else ""
+            bound_id = settings.category_channels.get(cat.key)
+            if bound_id == chat_id:
+                mark = "✅ "
+            elif bound_id:
+                mark = "🔒 "
+            else:
+                mark = ""
             row.append(
                 InlineKeyboardButton(
                     text=f"{mark}{cat.title.replace('Layarkita • ', '')}",
@@ -73,6 +79,20 @@ def _channel_bind_keyboard(chat_id: int, settings: Settings) -> InlineKeyboardMa
             )
         rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _format_bind_checklist(settings: Settings) -> str:
+    lines: list[str] = []
+    bound_n = 0
+    for cat in CHANNEL_CATEGORIES:
+        cid = settings.category_channels.get(cat.key)
+        short_t = escape(cat.title.replace("Layarkita • ", ""))
+        if cid:
+            bound_n += 1
+            lines.append(f"✅ <b>{short_t}</b> — <code>{cid}</code>")
+        else:
+            lines.append(f"⬜ <b>{short_t}</b> — <i>belum di-bind</i>")
+    return f"📊 <b>Status 11 Channel ({bound_n}/11)</b>\n" + "\n".join(lines)
 
 
 @router.my_chat_member()
@@ -126,6 +146,13 @@ async def cb_bind_channel_category(
         return
     _, cat_key, chat_id_str = callback.data.split(":", 2)
     chat_id = int(chat_id_str)
+    existing_owner = settings.category_channels.get(cat_key)
+    if existing_owner and existing_owner != chat_id:
+        await callback.answer(
+            f"Kategori ini sudah terisi channel {existing_owner}. Pilih kategori ⬜ lainnya agar tidak tertukar.",
+            show_alert=True,
+        )
+        return
     await callback.answer("⏳ Mengatur channel & upload logo...")
     try:
         cat = await apply_channel_profile(bot, chat_id, cat_key)
@@ -138,6 +165,10 @@ async def cb_bind_channel_category(
             )
         return
 
+    # Prevent the same channel from holding two category slots if re-assigned
+    for k, v in list(settings.category_channels.items()):
+        if v == chat_id and k != cat_key:
+            del settings.category_channels[k]
     settings.category_channels[cat_key] = chat_id
     _save_category_channels_to_env(settings.category_channels)
     if callback.message:
@@ -145,11 +176,19 @@ async def cb_bind_channel_category(
             f"✅ <b>Channel Siap!</b>\n"
             f"• Nama: <b>{escape(cat.title)}</b>\n"
             f"• ID: <code>{chat_id}</code>\n"
-            f"• Logo & Deskripsi: <b>Terpasang</b>\n"
-            f"• Total channel terhubung: <b>{len(settings.category_channels)}/11</b>\n\n"
-            "<i>Pastikan di pengaturan Telegram channel sudah aktif: Edit Channel → Channel Type → Restrict Saving Content.</i>",
+            f"• Logo & Deskripsi: <b>Terpasang</b>\n\n"
+            f"{_format_bind_checklist(settings)}\n\n"
+            "<i>Pastikan di Telegram tiap channel aktif: Edit Channel → Channel Type → Restrict Saving Content.</i>",
             parse_mode="HTML",
         )
+
+
+@router.message(Command("bindstatus"))
+async def cmd_bind_status(message: Message, settings: Settings) -> None:
+    """Show 11-channel category binding checklist."""
+    if not _is_admin(message, settings):
+        return
+    await message.answer(_format_bind_checklist(settings), parse_mode="HTML")
 
 
 async def _resolve_chat_ref(bot: Bot, ref: str) -> int:
@@ -260,6 +299,7 @@ async def auto_index_channel_post(
         series_name=parsed.series_name,
         season=parsed.season,
         episode=parsed.episode,
+        channel_id=message.chat.id,
     )
     logger.info(
         "Indexed movie #%s: %s (%s) [msg=%s]",

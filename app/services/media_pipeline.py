@@ -725,6 +725,7 @@ async def ingest_url_to_channel(
             series_name=parsed.series_name,
             season=parsed.season,
             episode=parsed.episode,
+            channel_id=target_chat_id,
         )
         return IngestResult(
             movie_id=movie_id,

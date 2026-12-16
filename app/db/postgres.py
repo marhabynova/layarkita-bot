@@ -24,6 +24,7 @@ def _record_to_movie(row: asyncpg.Record) -> Movie:
         series_name=row.get("series_name"),
         season=row.get("season"),
         episode=row.get("episode"),
+        channel_id=int(row["channel_id"] or 0) if "channel_id" in row else 0,
     )
 
 
@@ -79,10 +80,12 @@ class PostgresDatabase(Database):
                     genre TEXT,
                     quality TEXT,
                     file_id TEXT NOT NULL,
-                    channel_message_id BIGINT NOT NULL UNIQUE,
+                    channel_id BIGINT NOT NULL DEFAULT 0,
+                    channel_message_id BIGINT NOT NULL,
                     duration_sec INTEGER NOT NULL DEFAULT 0,
                     views_count INTEGER NOT NULL DEFAULT 0,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE (channel_id, channel_message_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_movies_title ON movies(title);
@@ -127,6 +130,10 @@ class PostgresDatabase(Database):
                 ALTER TABLE movies ADD COLUMN IF NOT EXISTS series_name TEXT;
                 ALTER TABLE movies ADD COLUMN IF NOT EXISTS season INTEGER;
                 ALTER TABLE movies ADD COLUMN IF NOT EXISTS episode INTEGER;
+                ALTER TABLE movies ADD COLUMN IF NOT EXISTS channel_id BIGINT NOT NULL DEFAULT 0;
+                ALTER TABLE movies DROP CONSTRAINT IF EXISTS movies_channel_message_id_key;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_movies_channel_msg
+                    ON movies(channel_id, channel_message_id);
                 CREATE INDEX IF NOT EXISTS idx_movies_series ON movies(content_type, series_name);
                 """
             )
@@ -163,17 +170,18 @@ class PostgresDatabase(Database):
         series_name: str | None = None,
         season: int | None = None,
         episode: int | None = None,
+        channel_id: int = 0,
     ) -> int:
         ctype = "series" if content_type == "series" else "movie"
         async with self.pool.acquire() as conn:
             movie_id = await conn.fetchval(
                 """
                 INSERT INTO movies (
-                    title, year, genre, quality, file_id, channel_message_id, duration_sec,
-                    content_type, series_name, season, episode
+                    title, year, genre, quality, file_id, channel_id, channel_message_id,
+                    duration_sec, content_type, series_name, season, episode
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                ON CONFLICT (channel_message_id) DO UPDATE SET
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT (channel_id, channel_message_id) DO UPDATE SET
                     title = EXCLUDED.title,
                     year = EXCLUDED.year,
                     genre = EXCLUDED.genre,
@@ -191,6 +199,7 @@ class PostgresDatabase(Database):
                 genre,
                 quality,
                 file_id,
+                channel_id,
                 channel_message_id,
                 duration_sec,
                 ctype,

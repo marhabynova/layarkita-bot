@@ -23,6 +23,7 @@ class Movie:
     series_name: str | None = None
     season: int | None = None
     episode: int | None = None
+    channel_id: int = 0
 
 
 @dataclass(slots=True)
@@ -104,6 +105,7 @@ class Database(ABC):
         series_name: str | None = None,
         season: int | None = None,
         episode: int | None = None,
+        channel_id: int = 0,
     ) -> int:
         """Insert or update a movie or series episode and return its ID."""
 

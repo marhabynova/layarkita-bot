@@ -42,6 +42,39 @@ async def test_thousands_of_movies_and_search() -> None:
 
 
 @pytest.mark.asyncio
+async def test_multi_channel_same_message_id_isolated() -> None:
+    db = SQLiteDatabase(":memory:")
+    await db.init()
+    try:
+        id_a = await db.add_movie(
+            title="Solo Leveling Ep 1",
+            year=2024,
+            genre="Anime",
+            quality="720P",
+            file_id="fid_anime_1",
+            channel_message_id=2,
+            channel_id=-100111,
+        )
+        id_b = await db.add_movie(
+            title="Queen of Tears Ep 1",
+            year=2024,
+            genre="Drakor",
+            quality="720P",
+            file_id="fid_drakor_1",
+            channel_message_id=2,
+            channel_id=-100222,
+        )
+        assert id_a != id_b
+        m_a = await db.get_movie(id_a)
+        m_b = await db.get_movie(id_b)
+        assert m_a is not None and m_a.channel_id == -100111
+        assert m_b is not None and m_b.channel_id == -100222
+        assert (await db.get_stats()).total_movies == 2
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_affiliate_gate_timed_and_per_movie() -> None:
     db = SQLiteDatabase(":memory:")
     await db.init()

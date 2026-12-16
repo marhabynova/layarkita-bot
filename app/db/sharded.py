@@ -41,9 +41,10 @@ class ShardedDatabase(Database):
         series_name: str | None = None,
         season: int | None = None,
         episode: int | None = None,
+        channel_id: int = 0,
     ) -> int:
-        # Deterministic shard placement by channel_message_id so updates hit the same shard
-        shard_idx = abs(channel_message_id) % len(self._shards)
+        # Deterministic shard placement by (channel_id, channel_message_id)
+        shard_idx = abs(channel_id * 1_000_003 + channel_message_id) % len(self._shards)
         local_id = await self._shards[shard_idx].add_movie(
             title=title,
             year=year,
@@ -56,6 +57,7 @@ class ShardedDatabase(Database):
             series_name=series_name,
             season=season,
             episode=episode,
+            channel_id=channel_id,
         )
         # Encode shard index into global movie ID: local_id * 100 + shard_idx (supports up to 100 shards)
         return local_id * 100 + shard_idx
@@ -87,6 +89,7 @@ class ShardedDatabase(Database):
             series_name=movie.series_name,
             season=movie.season,
             episode=movie.episode,
+            channel_id=movie.channel_id,
         )
 
     async def search_movies(
