@@ -137,9 +137,9 @@ CATEGORY_BY_KEY: dict[str, ChannelCategory] = {c.key: c for c in CHANNEL_CATEGOR
 
 def generate_channel_logos(
     out_dir: Path = Path("assets/channels"),
-    base_logo: Path = Path("assets/channel_logo.jpg"),
+    base_logo: Path = Path("assets/bot_logo.jpg"),
 ) -> dict[str, Path]:
-    """Generate 11 brand-consistent 1024x1024 logos derived from official channel_logo.jpg."""
+    """Generate 11 brand-consistent 1024x1024 logos derived from official bot_logo.jpg."""
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
     for cat in CHANNEL_CATEGORIES:
