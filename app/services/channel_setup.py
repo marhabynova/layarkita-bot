@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile
 
 
@@ -193,7 +194,15 @@ async def apply_channel_profile(
     logo_path = logo_dir / f"{cat.key}.jpg"
     if not logo_path.exists():
         generate_channel_logos(logo_dir)
-    await bot.set_chat_title(chat_id=chat_id, title=cat.title)
-    await bot.set_chat_description(chat_id=chat_id, description=cat.description)
+    try:
+        await bot.set_chat_title(chat_id=chat_id, title=cat.title)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+    try:
+        await bot.set_chat_description(chat_id=chat_id, description=cat.description)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
     await bot.set_chat_photo(chat_id=chat_id, photo=FSInputFile(logo_path))
     return cat

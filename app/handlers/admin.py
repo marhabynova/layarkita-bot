@@ -257,6 +257,11 @@ async def auto_index_channel_post(
                 await message.delete()
         if settings.admin_ids and (is_ping or message.chat.id not in _NOTIFIED_UNBOUND_CHANNELS):
             _NOTIFIED_UNBOUND_CHANNELS.add(message.chat.id)
+            logger.info(
+                "Unbound channel detected via post: %s (%s)",
+                message.chat.title,
+                message.chat.id,
+            )
             with suppress(TelegramAPIError):
                 await bot.send_message(
                     settings.admin_ids[0],
