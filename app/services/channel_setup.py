@@ -22,111 +22,100 @@ class ChannelCategory:
 CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
     ChannelCategory(
         key="anime",
-        title="Layarkita • Anime",
+        title="Layarkita — Anime",
         description=(
-            "⛩ Koleksi Anime Sub Indo Terbaik & Terpopuler (Action, Fantasy, Shonen).\n"
-            "🎥 Kualitas jernih dengan subtitle tertanam.\n"
-            "🤖 Nonton & cari episode lengkap via @LayarkitaBot"
+            "Katalog serial dan film Anime dengan takarir Bahasa Indonesia.\n"
+            "Cari judul dan putar episode lengkap melalui @LayarkitaBot."
         ),
         hue_mod=110,
     ),
     ChannelCategory(
         key="drakor",
-        title="Layarkita • Drakor",
+        title="Layarkita — Drakor",
         description=(
-            "🇰🇷 Drama Korea Rating Tinggi Sub Indo (Romance, Thriller, Action, Comedy).\n"
-            "🎥 Episode lengkap & terupdate otomatis.\n"
-            "🤖 Akses katalog lengkap via @LayarkitaBot"
+            "Arsip Drama Korea pilihan dengan takarir Bahasa Indonesia.\n"
+            "Telusuri daftar episode tersusun rapi melalui @LayarkitaBot."
         ),
         hue_mod=82,
     ),
     ChannelCategory(
         key="donghua",
-        title="Layarkita • Donghua",
+        title="Layarkita — Donghua",
         description=(
-            "🐉 Animasi 3D China (Donghua) Sub Indo Terbaik & Terupdate.\n"
-            "🎥 Visual tajam & episode berurutan.\n"
-            "🤖 Tonton langsung lewat @LayarkitaBot"
+            "Katalog serial animasi 3D (Donghua) dengan takarir Bahasa Indonesia.\n"
+            "Putar episode berurutan dan terkurasi melalui @LayarkitaBot."
         ),
         hue_mod=122,
     ),
     ChannelCategory(
         key="dracin",
-        title="Layarkita • Dracin",
+        title="Layarkita — Dracin",
         description=(
-            "🏮 Drama China Pilihan Sub Indo (Wuxia, Kolosal, Modern Romance).\n"
-            "🎥 Tersusun rapi per season & episode.\n"
-            "🤖 Cari & tonton lewat @LayarkitaBot"
+            "Koleksi Drama China (Wuxia, Kolosal, Modern) takarir Bahasa Indonesia.\n"
+            "Akses katalog serial lengkap melalui @LayarkitaBot."
         ),
         hue_mod=105,
     ),
     ChannelCategory(
         key="action",
-        title="Layarkita • Film Action",
+        title="Layarkita — Action",
         description=(
-            "💥 Film Box Office Action, Crime, Martial Arts & Thriller Pilihan.\n"
-            "🎥 Kualitas HD jernih & siap tonton.\n"
-            "🤖 Cari judul favoritmu di @LayarkitaBot"
+            "Koleksi film Box Office Action, Crime, dan Thriller pilihan.\n"
+            "Cari dan tonton judul lengkap melalui @LayarkitaBot."
         ),
         hue_mod=94,
     ),
     ChannelCategory(
         key="horror",
-        title="Layarkita • Horror & Mystery",
+        title="Layarkita — Horror",
         description=(
-            "🕯 Film Horror, Thriller Psikologis & Mystery Terbaik Sub Indo.\n"
-            "🎥 Tersimpan aman & bebas iklan pop-up.\n"
-            "🤖 Putar langsung via @LayarkitaBot"
+            "Arsip film Horror, Mystery, dan Thriller psikologis pilihan.\n"
+            "Akses seluruh koleksi melalui @LayarkitaBot."
         ),
         hue_mod=66,
     ),
     ChannelCategory(
         key="scifi",
-        title="Layarkita • Sci-Fi & Fantasy",
+        title="Layarkita — Sci-Fi",
         description=(
-            "🚀 Film Fiksi Ilmiah, Luar Angkasa & Dunia Fantasi Epik.\n"
-            "🎥 Encode tajam & suara jernih.\n"
-            "🤖 Jelajahi katalog di @LayarkitaBot"
+            "Koleksi film Sci-Fi, Fantasi Epik, dan Fiksi Ilmiah pilihan.\n"
+            "Telusuri judul favoritmu melalui @LayarkitaBot."
         ),
         hue_mod=195,
     ),
     ChannelCategory(
         key="comedy",
-        title="Layarkita • Comedy & Family",
+        title="Layarkita — Comedy",
         description=(
-            "🍿 Film Komedi, Animasi Keluarga & Hiburan Santai Pilihan.\n"
-            "🎥 Cocok ditonton kapan saja.\n"
-            "🤖 Pilih film di @LayarkitaBot"
+            "Koleksi film Komedi dan Keluarga pilihan.\n"
+            "Akses katalog tontonan lengkap melalui @LayarkitaBot."
         ),
         hue_mod=148,
     ),
     ChannelCategory(
         key="romance",
-        title="Layarkita • Romance & Drama",
+        title="Layarkita — Romance",
         description=(
-            "🎭 Film Drama & Romantis Pilihan dengan Cerita Kuat.\n"
-            "🎥 Kualitas rapi dengan subtitle Indonesia.\n"
-            "🤖 Tonton langsung lewat @LayarkitaBot"
+            "Arsip film Drama dan Romantis pilihan.\n"
+            "Putar judul pilihanmu langsung melalui @LayarkitaBot."
         ),
         hue_mod=88,
     ),
     ChannelCategory(
         key="dubindo",
-        title="Layarkita • Dub Indo",
+        title="Layarkita — Dub Indo",
         description=(
-            "🇮🇩 Koleksi Film & Anime Dubbing Bahasa Indonesia (Audio Indo, Tanpa Sub).\n"
-            "🎥 Praktis ditonton santai.\n"
-            "🤖 Akses seluruh koleksi di @LayarkitaBot"
+            "Koleksi film dan serial dengan audio Bahasa Indonesia (Dubbing).\n"
+            "Akses katalog lengkap melalui @LayarkitaBot."
         ),
         hue_mod=220,
     ),
     ChannelCategory(
         key="main",
-        title="Layarkita • Pusat & Update",
+        title="Layarkita — Pusat",
         description=(
-            "🎬 Channel Utama & Vault Resmi Layarkita.\n"
-            "🔔 Info rilis film/series baru & akses cepat ke bot resmi.\n"
-            "🤖 Mulai menonton: @LayarkitaBot"
+            "Gerbang resmi dan indeks pembaruan katalog Layarkita.\n"
+            "Akses pencarian film dan serial lengkap melalui @LayarkitaBot."
         ),
         hue_mod=100,
     ),

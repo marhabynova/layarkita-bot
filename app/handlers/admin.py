@@ -73,7 +73,7 @@ def _channel_bind_keyboard(chat_id: int, settings: Settings) -> InlineKeyboardMa
                 mark = ""
             row.append(
                 InlineKeyboardButton(
-                    text=f"{mark}{cat.title.replace('Layarkita • ', '')}",
+                    text=f"{mark}{cat.title.replace('Layarkita — ', '')}",
                     callback_data=f"bindch:{cat.key}:{chat_id}",
                 )
             )
@@ -86,7 +86,7 @@ def _format_bind_checklist(settings: Settings) -> str:
     bound_n = 0
     for cat in CHANNEL_CATEGORIES:
         cid = settings.category_channels.get(cat.key)
-        short_t = escape(cat.title.replace("Layarkita • ", ""))
+        short_t = escape(cat.title.replace("Layarkita — ", ""))
         if cid:
             bound_n += 1
             lines.append(f"✅ <b>{short_t}</b> — <code>{cid}</code>")
