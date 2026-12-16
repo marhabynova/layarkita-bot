@@ -23,7 +23,6 @@ logger = logging.getLogger(__name__)
 _ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
 _BSTATION_ANIME_URL = "https://www.bilibili.tv/id/anime"
 _BSTATION_SEARCH_URL = "https://www.bilibili.tv/id/search-result?q="
-_TMDB_WEB_POPULAR_URL = "https://www.themoviedb.org/movie"
 _TVMAZE_SHOWS_URL = "https://api.tvmaze.com/shows?page=0"
 
 # High-demand blockbuster seeds combined with live scraped charts
@@ -119,6 +118,39 @@ def _title_matches_query(video_title: str, target_title: str) -> bool:
     return matched >= required
 
 
+def _sync_verify_bstation_title(url: str, expected_title: str) -> bool:
+    """Confirm the Bstation show/playlist real title actually matches expected_title."""
+    opts: dict[str, object] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "playlistend": 1,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            real_title = str((info or {}).get("title") or "").strip()
+            return bool(real_title and _title_matches_query(real_title, expected_title))
+    except yt_dlp.utils.DownloadError:
+        return False
+
+
+async def _find_verified_bstation_url(session: AsyncSession, query: str) -> str | None:
+    """Search Bstation and return /id/play/<id> only if real series title matches query."""
+    try:
+        resp = await session.get(f"{_BSTATION_SEARCH_URL}{quote_plus(query)}", timeout=8)
+        if resp.status_code != 200:
+            return None
+        pids = list(dict.fromkeys(re.findall(r"/id/play/(\d+)", resp.text)))[:3]
+        for pid in pids:
+            candidate_url = f"https://www.bilibili.tv/id/play/{pid}"
+            if await asyncio.to_thread(_sync_verify_bstation_title, candidate_url, query):
+                return candidate_url
+    except _NET_ERRS as exc:
+        logger.debug("Bstation verified search failed for %s: %s", query, exc)
+    return None
+
+
 async def _discover_top_anime_bstation(limit: int = 8) -> list[TrendingCandidate]:
     """Discover high-rated trending anime via AniList GraphQL (>=78) + live Bstation catalog."""
     candidates: list[TrendingCandidate] = []
@@ -167,33 +199,25 @@ async def _discover_top_anime_bstation(limit: int = 8) -> list[TrendingCandidate
             except _NET_ERRS as exc:
                 logger.warning("AniList GraphQL fetch failed: %s", exc)
 
-            # Resolve top anime titles to official Bstation (/id/play/<id>) streams
+            # Resolve top anime titles to verified Bstation (/id/play/<id>) streams
             for name, year, genre_str in anime_targets:
                 if len(candidates) >= limit:
                     break
                 key = name.lower()
                 if key in seen:
                     continue
-                try:
-                    s_resp = await session.get(
-                        f"{_BSTATION_SEARCH_URL}{quote_plus(name)}", timeout=8
+                verified_url = await _find_verified_bstation_url(session, name)
+                if not verified_url:
+                    continue
+                seen.add(key)
+                year_part = f" ({year})" if year.isdigit() else ""
+                candidates.append(
+                    TrendingCandidate(
+                        url=verified_url,
+                        title=name,
+                        formatted_caption=f"{name}{year_part} | {genre_str} | 1080p",
                     )
-                    if s_resp.status_code != 200:
-                        continue
-                    play_ids = list(dict.fromkeys(re.findall(r"/id/play/(\d+)", s_resp.text)))
-                    if not play_ids:
-                        continue
-                    seen.add(key)
-                    year_part = f" ({year})" if year.isdigit() else ""
-                    candidates.append(
-                        TrendingCandidate(
-                            url=f"https://www.bilibili.tv/id/play/{play_ids[0]}",
-                            title=name,
-                            formatted_caption=f"{name}{year_part} | {genre_str} | 1080p",
-                        )
-                    )
-                except _NET_ERRS as exc:
-                    logger.debug("Bstation search failed for %s: %s", name, exc)
+                )
 
             # 2. Supplement directly from Bstation /id/anime live featured carousel
             if len(candidates) < limit:
@@ -227,7 +251,7 @@ async def _discover_top_anime_bstation(limit: int = 8) -> list[TrendingCandidate
 
 
 async def _discover_box_office_movies(limit: int = 6) -> list[TrendingCandidate]:
-    """Discover high-rated movies/OVA on Bstation (skipping unsubtitled long Dailymotion spam)."""
+    """Discover high-rated movies/OVA on Bstation only when title strictly matches."""
     candidates: list[TrendingCandidate] = []
     seen: set[str] = set()
     try:
@@ -237,26 +261,18 @@ async def _discover_box_office_movies(limit: int = 6) -> list[TrendingCandidate]
                     break
                 if movie_name.lower() in seen:
                     continue
-                try:
-                    b_resp = await session.get(
-                        f"{_BSTATION_SEARCH_URL}{quote_plus(movie_name)}", timeout=7
+                verified_url = await _find_verified_bstation_url(session, movie_name)
+                if not verified_url:
+                    continue
+                clean_t = _TRAILING_YEAR_RE.sub("", movie_name).strip() or movie_name
+                seen.add(clean_t.lower())
+                candidates.append(
+                    TrendingCandidate(
+                        url=verified_url,
+                        title=clean_t,
+                        formatted_caption=f"{clean_t} | {genre_str} | 720p",
                     )
-                    if b_resp.status_code != 200:
-                        continue
-                    pids = re.findall(r"/id/play/(\d+)", b_resp.text)
-                    if not pids:
-                        continue
-                    clean_t = _TRAILING_YEAR_RE.sub("", movie_name).strip() or movie_name
-                    seen.add(clean_t.lower())
-                    candidates.append(
-                        TrendingCandidate(
-                            url=f"https://www.bilibili.tv/id/play/{pids[0]}",
-                            title=clean_t,
-                            formatted_caption=f"{clean_t} | {genre_str} | 720p",
-                        )
-                    )
-                except _NET_ERRS as exc:
-                    logger.debug("Bstation movie search failed for %s: %s", movie_name, exc)
+                )
     except _NET_ERRS as exc:
         logger.warning("Box office discovery failed: %s", exc)
     return candidates
@@ -290,26 +306,16 @@ async def _discover_top_drakor(limit: int = 5) -> list[TrendingCandidate]:
                 if drama_name.lower() in seen:
                     continue
 
-                # 1) Try official Bstation series play ID first
-                resolved_url: str | None = None
-                try:
-                    b_resp = await session.get(
-                        f"{_BSTATION_SEARCH_URL}{quote_plus(drama_name)}", timeout=7
-                    )
-                    if b_resp.status_code == 200:
-                        pids = re.findall(r"/id/play/(\d+)", b_resp.text)
-                        if pids:
-                            resolved_url = f"https://www.bilibili.tv/id/play/{pids[0]}"
-                except _NET_ERRS:
-                    resolved_url = None
+                # 1) Try verified official Bstation series play ID first
+                resolved_url = await _find_verified_bstation_url(session, drama_name)
 
-                # 2) Fallback to Dailymotion full episode (25-75 min) matching exact drama title
+                # 2) Dailymotion fallback only if duration fits crisp 50MB Bot API (<38m)
                 if not resolved_url:
                     q = quote_plus(f"{drama_name} ep 1 sub indo")
                     dm_url = (
                         "https://api.dailymotion.com/videos"
                         f"?search={q}&sort=relevance"
-                        "&longer_than=25&shorter_than=75"
+                        "&longer_than=20&shorter_than=38"
                         "&limit=6&fields=id,title,duration,url"
                     )
                     try:
@@ -355,24 +361,14 @@ async def _discover_top_dracin_donghua(limit: int = 5) -> list[TrendingCandidate
                     break
                 if title_name.lower() in seen:
                     continue
-                resolved_url: str | None = None
-                try:
-                    b_resp = await session.get(
-                        f"{_BSTATION_SEARCH_URL}{quote_plus(title_name)}", timeout=7
-                    )
-                    if b_resp.status_code == 200:
-                        pids = re.findall(r"/id/play/(\d+)", b_resp.text)
-                        if pids:
-                            resolved_url = f"https://www.bilibili.tv/id/play/{pids[0]}"
-                except _NET_ERRS:
-                    resolved_url = None
+                resolved_url = await _find_verified_bstation_url(session, title_name)
 
                 if not resolved_url:
                     q = quote_plus(f"{title_name} sub indo")
                     dm_url = (
                         "https://api.dailymotion.com/videos"
                         f"?search={q}&sort=relevance"
-                        "&longer_than=18&shorter_than=65"
+                        "&longer_than=18&shorter_than=38"
                         "&limit=5&fields=id,title,duration,url"
                     )
                     try:

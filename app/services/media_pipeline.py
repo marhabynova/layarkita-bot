@@ -628,7 +628,11 @@ async def ingest_url_to_channel(
 
             output_video = work_dir / "processed.mp4"
             if active_preset != "fast" or final_sub is not None:
-                if media.video_path.stat().st_size > max_tg_bytes or dur_est > 900:
+                if (
+                    final_sub is not None
+                    or media.video_path.stat().st_size > max_tg_bytes
+                    or dur_est > 900
+                ):
                     p1, p2 = _build_hq_fit_2pass_cmds(
                         media.video_path,
                         output_video,
