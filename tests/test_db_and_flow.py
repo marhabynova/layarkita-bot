@@ -233,3 +233,52 @@ def test_season_episode_pagination_and_sosmed_routes() -> None:
     menu_cbs = {btn.callback_data for row in _main_menu_kb().inline_keyboard for btn in row}
     assert {"p:m:0", "s:all:0", "s:Anime:0", "s:Drakor:0", "s:Donghua:0", "s:Dracin:0", "g:Action:0", "g:Dub Indo:0"} <= menu_cbs
     assert set(_SOSMED_CATEGORY_MAP) == {"anime", "drakor", "donghua", "dracin", "action", "horror", "scifi", "comedy", "romance", "dubindo"}
+
+
+@pytest.mark.asyncio
+async def test_publish_showcase_card_only_posts_to_pusat_hub() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.config import Settings
+    from app.services.media_pipeline import publish_showcase_card
+
+    bot = AsyncMock()
+    bot.get_me = AsyncMock(return_value=SimpleNamespace(username="LayarkitaBot"))
+    bot.send_message = AsyncMock()
+    cfg = Settings(force_sub_channel_id=-1005774933623, storage_channel_id=-1005774933623)
+
+    # Skips if video was uploaded directly to Pusat itself
+    await publish_showcase_card(
+        bot=bot,
+        settings=cfg,
+        movie_id=10,
+        title="Test Film",
+        year=2025,
+        genre="Action",
+        quality="720P",
+        vault_chat_id=-1005774933623,
+    )
+    bot.send_message.assert_not_awaited()
+
+    # Posts card with stream deep-link button when uploaded to Private Vault
+    await publish_showcase_card(
+        bot=bot,
+        settings=cfg,
+        movie_id=11,
+        title="Attack on Titan — S1 • Eps 01",
+        year=2013,
+        genre="Anime, Action",
+        quality="720P",
+        content_type="series",
+        series_name="Attack on Titan",
+        season=1,
+        episode=1,
+        vault_chat_id=-1005934555040,
+    )
+    bot.send_message.assert_awaited_once()
+    call_kw = bot.send_message.call_args.kwargs
+    assert call_kw["chat_id"] == -1005774933623
+    urls = [b.url for row in call_kw["reply_markup"].inline_keyboard for b in row]
+    assert "https://t.me/LayarkitaBot?start=w_11" in urls
+    assert "https://t.me/LayarkitaBot?start=ser_11" in urls

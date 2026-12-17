@@ -9,13 +9,16 @@ import shutil
 import socket
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
 from aiogram import Bot
-from aiogram.types import FSInputFile
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from curl_cffi import requests as creq
 from curl_cffi.requests.exceptions import RequestException
 
@@ -162,7 +165,13 @@ def _sync_ytdlp_download(
         "no_warnings": True,
     }
     host = (urlparse(url).hostname or "").lower()
-    bypass_tor_hosts = ("bilibili.tv", "dailymotion.com", "vimeo.com")
+    bypass_tor_hosts = (
+        "bilibili.tv",
+        "dailymotion.com",
+        "vimeo.com",
+        "r2.cloudflarestorage.com",
+        "filedon.co",
+    )
     if proxy and not any(host.endswith(h) for h in bypass_tor_hosts):
         ydl_opts["proxy"] = proxy
 
@@ -318,7 +327,7 @@ async def probe_video_dimensions(video_path: Path) -> tuple[int | None, int | No
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,duration",
+        "stream=width,height,duration:format=duration",
         "-of",
         "json",
         str(video_path),
@@ -339,7 +348,8 @@ async def probe_video_dimensions(video_path: Path) -> tuple[int | None, int | No
         st = streams[0]
         w = int(st["width"]) if st.get("width") else None
         h = int(st["height"]) if st.get("height") else None
-        dur = int(float(st["duration"])) if st.get("duration") else None
+        raw_dur = st.get("duration") or (data.get("format") or {}).get("duration")
+        dur = int(float(raw_dur)) if raw_dur else None
         return w, h, dur
     except (OSError, ValueError, KeyError):
         return None, None, None
@@ -359,9 +369,9 @@ async def run_ffmpeg(args: list[str]) -> None:
 
 
 def _calc_fit_profile(dur_sec: int) -> tuple[int, int, int]:
-    """Compute (video_kbps, audio_kbps, target_width) for 2-pass VBR <47MB without macroblocking."""
+    """Compute (video_kbps, audio_kbps, target_width) for 2-pass VBR <45MB without macroblocking."""
     dur = max(1, dur_sec)
-    total_kbps = max(110, int((44.5 * 8 * 1024) / dur))
+    total_kbps = max(110, int((43.5 * 8 * 1024) / dur))
     audio_kbps = 48 if total_kbps < 200 else (64 if total_kbps < 350 else 96)
     video_kbps = max(80, total_kbps - audio_kbps)
     if video_kbps >= 320:
@@ -411,7 +421,8 @@ def _build_hq_fit_2pass_cmds(
         else f"scale='min({target_w},iw)':-2:flags=lanczos"
     )
     vf_parts: list[str] = []
-    if src_height is not None and src_height < 720:
+    src_size = src_path.stat().st_size if src_path.exists() else 0
+    if src_height is not None and src_height < 720 and dur_sec <= 600 and src_size < 100_000_000:
         vf_parts.append("hqdn3d=0.6:0.6:3:3")
     vf_parts.extend([scale_expr, "cas=strength=0.35"])
     sub_vf = _subtitle_vf_filter(subtitle_path)
@@ -495,14 +506,32 @@ def _build_hq_fit_2pass_cmds(
     return pass1_cmd, pass2_cmd
 
 
+def _calc_split_chunks(dur_sec: int, max_chunk_sec: int = 2100) -> list[tuple[int, int]]:
+    """Split a long duration into even (start_sec, duration_sec) chunks for <50MB Bot API."""
+    total = max(1, int(dur_sec))
+    step = max(300, max_chunk_sec)
+    parts = max(2, (total + step - 1) // step)
+    base_len = total // parts
+    rem = total % parts
+    chunks: list[tuple[int, int]] = []
+    offset = 0
+    for idx in range(parts):
+        length = base_len + (1 if idx < rem else 0)
+        chunks.append((offset, length))
+        offset += length
+    return chunks
+
+
 def _build_hq_fit_cmd(
     src_path: Path,
     out_path: Path,
     dur_sec: int,
     subtitle_path: Path | None = None,
     upscale: bool = False,
+    src_height: int | None = None,
+    tune_hint: str | None = None,
 ) -> list[str]:
-    """Single-pass fallback helper kept for compatibility."""
+    """Single-pass fast-fit command (uses veryfast preset for long videos >10m)."""
     _, pass2_cmd = _build_hq_fit_2pass_cmds(
         src_path=src_path,
         out_path=out_path,
@@ -510,8 +539,15 @@ def _build_hq_fit_cmd(
         passlog_prefix=out_path.parent / "ffmpeg2pass",
         subtitle_path=subtitle_path,
         upscale=upscale,
+        src_height=src_height,
+        tune_hint=tune_hint,
     )
-    return [tok for i, tok in enumerate(pass2_cmd) if tok != "-pass" and (i == 0 or pass2_cmd[i - 1] != "-pass")]
+    cmd = [tok for i, tok in enumerate(pass2_cmd) if tok != "-pass" and (i == 0 or pass2_cmd[i - 1] != "-pass")]
+    if dur_sec > 600 and "-preset" in cmd:
+        idx = cmd.index("-preset")
+        if idx + 1 < len(cmd):
+            cmd[idx + 1] = "veryfast"
+    return cmd
 
 
 async def ingest_url_to_channel(
@@ -558,23 +594,336 @@ async def ingest_url_to_channel(
             playlist_item,
             dub_indo_hint,
         )
+        return await _process_and_upload_media(
+            bot=bot,
+            db=db,
+            settings=settings,
+            media=media,
+            work_dir=work_dir,
+            custom_title=custom_title,
+            active_preset=active_preset,
+            should_translate=should_translate,
+            dub_indo_hint=dub_indo_hint,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
+
+async def ingest_local_file_to_channel(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    file_path: Path,
+    custom_title: str | None = None,
+    preset: str | None = None,
+    translate_sub: bool | None = None,
+) -> IngestResult:
+    """Process a local downloaded video file (e.g. from qBittorrent) and upload to Storage Channel."""
+    if not settings.storage_channel_id:
+        raise RuntimeError("STORAGE_CHANNEL_ID is not configured.")
+    if not file_path.exists() or not file_path.is_file():
+        raise FileNotFoundError(f"File video tidak ditemukan: {file_path}")
+
+    active_preset = preset or settings.default_quality_preset
+    if active_preset not in ("fast", "enhance", "upscale_1080p"):
+        raise ValueError("Preset kualitas tidak valid.")
+    dub_indo_hint = is_dub_indo(custom_title, file_path.stem)
+    should_translate = (
+        False
+        if dub_indo_hint
+        else (settings.auto_translate_subtitles if translate_sub is None else translate_sub)
+    )
+    temp_root = Path(settings.temp_download_dir)
+    temp_root.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(temp_root).free < 1_500_000_000:
+        raise RuntimeError("Ruang disk sementara rendah (<1.5 GB); lewati unduhan.")
+
+    work_dir = temp_root / uuid.uuid4().hex
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        local_vid = work_dir / file_path.name
+        await asyncio.to_thread(shutil.copy2, file_path, local_vid)
+        sub_path: Path | None = None
+        sub_lang: str | None = None
+        for ext in (".id.srt", ".en.srt", ".srt", ".ass", ".vtt"):
+            cand_sub = file_path.with_suffix(ext)
+            if cand_sub.exists():
+                sub_path = work_dir / cand_sub.name
+                await asyncio.to_thread(shutil.copy2, cand_sub, sub_path)
+                sub_lang = "id" if ".id." in cand_sub.name.lower() else "en"
+                break
+        if sub_path is None:
+            for sub_dir in (file_path.parent, file_path.parent / "Subs"):
+                if not sub_dir.is_dir():
+                    continue
+                srts = sorted(sub_dir.glob("*.srt"))
+                if srts:
+                    chosen = next((s for s in srts if "ind" in s.name.lower()), srts[0])
+                    sub_path = work_dir / chosen.name
+                    await asyncio.to_thread(shutil.copy2, chosen, sub_path)
+                    sub_lang = "id" if "ind" in chosen.name.lower() else "en"
+                    break
+        if sub_path is None:
+            emb_srt = work_dir / "embedded.srt"
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-i", str(local_vid), "-map", "0:s:0", str(emb_srt),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if proc.returncode == 0 and emb_srt.exists() and emb_srt.stat().st_size > 50:
+                sub_path = emb_srt
+                sub_lang = "en"
+        _, _, dur_sec = await probe_video_dimensions(local_vid)
+        media = DownloadedMedia(
+            video_path=local_vid,
+            subtitle_path=sub_path,
+            subtitle_lang=sub_lang,
+            title=custom_title or file_path.stem,
+            duration_sec=dur_sec or 0,
+        )
+        return await _process_and_upload_media(
+            bot=bot,
+            db=db,
+            settings=settings,
+            media=media,
+            work_dir=work_dir,
+            custom_title=custom_title,
+            active_preset=active_preset,
+            should_translate=should_translate,
+            dub_indo_hint=dub_indo_hint,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def publish_showcase_card(
+    bot: Bot,
+    settings: Settings,
+    movie_id: int,
+    title: str,
+    year: int | None,
+    genre: str | None,
+    quality: str | None,
+    content_type: str = "movie",
+    series_name: str | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    vault_chat_id: int = 0,
+) -> None:
+    """Post a clean showcase card with a deep-link stream button to the public Pusat hub."""
+    hub_id = settings.force_sub_channel_id or settings.category_channels.get("main") or 0
+    if not hub_id or hub_id == vault_chat_id:
+        return
+    try:
+        me = await bot.get_me()
+        uname = me.username or ""
+        if not uname:
+            return
+        meta = " • ".join(p for p in (str(year) if year else "", quality or "", genre or "") if p)
+        if content_type == "series":
+            s_title = series_name or title
+            s_num = season or 1
+            e_num = episode or 1
+            text = (
+                f"📺 <b>{escape(s_title)}</b> — Season {s_num} • Episode {e_num:02d}\n"
+                f"📌 {escape(meta or 'Series Sub Indo')}"
+            )
+            buttons = [
+                [
+                    InlineKeyboardButton(
+                        text=f"▶️ Putar Eps {e_num:02d}",
+                        url=f"https://t.me/{uname}?start=w_{movie_id}",
+                    ),
+                    InlineKeyboardButton(
+                        text="📋 Daftar Episode",
+                        url=f"https://t.me/{uname}?start=ser_{movie_id}",
+                    ),
+                ]
+            ]
+        else:
+            text = (
+                f"🎬 <b>{escape(title)}</b>\n"
+                f"📌 {escape(meta or 'Film Sub Indo')}"
+            )
+            buttons = [
+                [
+                    InlineKeyboardButton(
+                        text=f"▶️ Stream di @{uname}",
+                        url=f"https://t.me/{uname}?start=w_{movie_id}",
+                    )
+                ]
+            ]
+        await bot.send_message(
+            chat_id=hub_id,
+            text=text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            parse_mode="HTML",
+        )
+    except TelegramAPIError as exc:
+        logger.debug("Showcase card post skipped: %s", exc)
+
+
+async def _ingest_split_long_movie(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    media: DownloadedMedia,
+    work_dir: Path,
+    custom_title: str | None,
+    dur_est: int,
+    src_h: int | None,
+    final_sub: Path | None,
+    translated_flag: bool,
+) -> IngestResult:
+    """Split a >50m movie into ~35m parts (<44MB each) and upload each part in order."""
+    chunks = _calc_split_chunks(dur_est, max_chunk_sec=2100)
+    total_parts = len(chunks)
+    display_title = custom_title or media.title
+    parsed = parse_movie_metadata(display_title, media.video_path.name)
+    target_chat_id = settings.get_target_channel_id(parsed.genre, parsed.title)
+    first_result: IngestResult | None = None
+
+    for part_idx, (start_s, chunk_dur) in enumerate(chunks, start=1):
+        part_title = f"{parsed.title} (Part {part_idx}/{total_parts})"
+        if await db.movie_exists_by_title(part_title):
+            continue
+        out_part = work_dir / f"part_{part_idx}.mp4"
+        cmd = _build_hq_fit_cmd(
+            media.video_path,
+            out_part,
+            chunk_dur,
+            subtitle_path=final_sub,
+            upscale=False,
+            src_height=src_h,
+            tune_hint=display_title,
+        )
+        # Keep subtitle timestamps aligned when burning subs by placing -ss/-t after -i,
+        # or before -i for fast keyframe seek when no subtitle filter is used.
+        in_idx = cmd.index("-i")
+        if final_sub is not None:
+            cmd = cmd[: in_idx + 2] + ["-ss", str(start_s), "-t", str(chunk_dur)] + cmd[in_idx + 2 :]
+        else:
+            cmd = cmd[:in_idx] + ["-ss", str(start_s), "-t", str(chunk_dur)] + cmd[in_idx:]
+        await run_ffmpeg(cmd)
+        w, h, p_dur = await probe_video_dimensions(out_part)
+        q_tag = f"{h}P" if h else (parsed.quality or "HD")
+        year_str = f" ({parsed.year})" if parsed.year else ""
+        genre_str = f" | {parsed.genre}" if parsed.genre else ""
+        caption = f"{part_title}{year_str}{genre_str} | {q_tag} | FILM\n#Film #{q_tag}".strip()
+        sent = await bot.send_video(
+            chat_id=target_chat_id,
+            video=FSInputFile(out_part),
+            caption=caption,
+            width=w,
+            height=h,
+            duration=p_dur or chunk_dur,
+            supports_streaming=True,
+            protect_content=settings.protect_content,
+            request_timeout=300,
+        )
+        file_id = sent.video.file_id if sent.video else (
+            sent.document.file_id if sent.document else ""
+        )
+        movie_id = await db.add_movie(
+            title=part_title,
+            year=parsed.year,
+            genre=parsed.genre,
+            quality=q_tag,
+            file_id=file_id,
+            channel_message_id=sent.message_id,
+            duration_sec=p_dur or chunk_dur,
+            content_type="movie",
+            series_name=None,
+            season=None,
+            episode=None,
+            channel_id=target_chat_id,
+        )
+        out_part.unlink(missing_ok=True)
+        if first_result is None:
+            with suppress(TelegramAPIError):
+                await publish_showcase_card(
+                    bot=bot,
+                    settings=settings,
+                    movie_id=movie_id,
+                    title=part_title,
+                    year=parsed.year,
+                    genre=parsed.genre,
+                    quality=q_tag,
+                    content_type="movie",
+                    vault_chat_id=target_chat_id,
+                )
+            first_result = IngestResult(
+                movie_id=movie_id,
+                title=part_title,
+                channel_message_id=sent.message_id,
+                preset_used="fast",
+                subtitle_translated=translated_flag,
+            )
+
+    if first_result is None:
+        raise ValueError(f"Semua part untuk '{parsed.title}' sudah ada di katalog.")
+    return first_result
+
+
+async def _process_and_upload_media(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    media: DownloadedMedia,
+    work_dir: Path,
+    custom_title: str | None,
+    active_preset: str,
+    should_translate: bool,
+    dub_indo_hint: bool,
+) -> IngestResult:
+    """Shared subtitle/AI-dub/ffmpeg/dedup/Telegram upload pipeline for URL and local files."""
+    if True:
         is_dub = dub_indo_hint or is_dub_indo(media.title)
         native_dub = is_dub_indo(custom_title, media.title)
+        has_hardsub_indo = any(
+            bool(t and ("sub indo" in t.lower() or "subtitle indonesia" in t.lower()))
+            for t in (custom_title, media.title)
+        )
         final_sub = None if native_dub else media.subtitle_path
         sub_lang = media.subtitle_lang
 
-        if not native_dub and final_sub is None and settings.enable_ai_whisper_sub:
-            whisper_srt = await generate_srt_from_video(
-                media.video_path,
-                work_dir / "whisper_raw.srt",
-                model_size=settings.whisper_model_size,
+        max_tg_bytes = (
+            1950 * 1024 * 1024 if settings.telegram_api_base else 44 * 1024 * 1024
+        )
+        _, src_h, src_dur = await probe_video_dimensions(media.video_path)
+        dur_est = max(1, src_dur or media.duration_sec or 120)
+        needs_hd_upscale = active_preset == "fast" and src_h is not None and src_h < 720
+        est_video_kbps, _, _ = _calc_fit_profile(dur_est)
+        if (
+            not settings.telegram_api_base
+            and est_video_kbps < 130
+            and dur_est > 10800
+        ):
+            raise ValueError(
+                f"Durasi {dur_est}s terlalu panjang (>3 jam) untuk batas 50MB Bot API; lewati."
             )
+
+        if (
+            not native_dub
+            and not has_hardsub_indo
+            and final_sub is None
+            and settings.enable_ai_whisper_sub
+            and dur_est <= 2400
+        ):
+            try:
+                whisper_srt = await generate_srt_from_video(
+                    media.video_path,
+                    work_dir / "whisper_raw.srt",
+                    model_size=settings.whisper_model_size,
+                )
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                logger.warning("AI Whisper subtitle generation skipped: %s", exc)
+                whisper_srt = None
             if whisper_srt is not None:
                 final_sub = whisper_srt
                 sub_lang = "auto"
 
-        if not is_dub and final_sub is None:
+        if not is_dub and not has_hardsub_indo and final_sub is None:
             raise ValueError(
                 "Subtitle Indonesia/EN tidak ditemukan (ditolak agar tidak upload video tanpa sub)."
             )
@@ -608,43 +957,54 @@ async def ingest_url_to_channel(
                 media.video_path = dub_result
                 final_sub = None
 
-        max_tg_bytes = 46 * 1024 * 1024
-        _, src_h, src_dur = await probe_video_dimensions(media.video_path)
-        dur_est = max(1, src_dur or media.duration_sec or 120)
-        needs_hd_upscale = active_preset == "fast" and src_h is not None and src_h < 720
-        est_video_kbps, _, _ = _calc_fit_profile(dur_est)
-        if est_video_kbps < 130 and (
-            media.video_path.stat().st_size > max_tg_bytes
-            or needs_hd_upscale
-            or final_sub is not None
+        # Auto-split >50m movies into <44MB parts when using standard 50MB Telegram Bot API
+        if (
+            not settings.telegram_api_base
+            and est_video_kbps < 130
+            and dur_est <= 10800
         ):
-            raise ValueError(
-                f"Durasi {dur_est}s terlalu panjang untuk batas 50MB Bot API "
-                f"(bitrate {est_video_kbps}kbps akan pecah); lewati."
+            logger.info(
+                "Long movie (%ss); auto-splitting into <44MB parts for standard Bot API.",
+                dur_est,
+            )
+            return await _ingest_split_long_movie(
+                bot=bot,
+                db=db,
+                settings=settings,
+                media=media,
+                work_dir=work_dir,
+                custom_title=custom_title,
+                dur_est=dur_est,
+                src_h=src_h,
+                final_sub=final_sub,
+                translated_flag=translated_flag,
             )
 
-        # For longer videos (>15m) needing sub-HD upscale or >46 MiB fit, run 2-pass VBR (<46 MiB)
-        if needs_hd_upscale and dur_est > 900:
+        # Duration/size/bitrate guard already validated before Whisper/translation.
+
+        # For longer videos (>10m), run single-pass veryfast fit directly (avoids 2-pass CPU bottleneck)
+        if dur_est > 600 and (
+            final_sub is not None
+            or media.video_path.stat().st_size > max_tg_bytes
+            or needs_hd_upscale
+        ):
             logger.info(
-                "Source %sp (%ss); running 2-pass VBR HQ lanczos+CAS encode within Telegram limit.",
+                "Long media %sp (%ss); running 1-pass veryfast fit within Telegram limit.",
                 src_h,
                 dur_est,
             )
-            output_video = work_dir / "hd_fit.mp4"
-            p1, p2 = _build_hq_fit_2pass_cmds(
+            output_video = work_dir / "processed.mp4"
+            fast_cmd = _build_hq_fit_cmd(
                 media.video_path,
                 output_video,
                 dur_est,
-                passlog_prefix=work_dir / "ffmpeg2pass",
                 subtitle_path=final_sub,
-                upscale=True,
+                upscale=False,
                 src_height=src_h,
                 tune_hint=custom_title or media.title,
             )
-            await run_ffmpeg(p1)
-            await run_ffmpeg(p2)
+            await run_ffmpeg(fast_cmd)
             media.video_path.unlink(missing_ok=True)
-            active_preset = "upscale_1080p"
         else:
             if needs_hd_upscale:
                 logger.info(
@@ -655,11 +1015,7 @@ async def ingest_url_to_channel(
 
             output_video = work_dir / "processed.mp4"
             if active_preset != "fast" or final_sub is not None:
-                if (
-                    final_sub is not None
-                    or media.video_path.stat().st_size > max_tg_bytes
-                    or dur_est > 900
-                ):
+                if final_sub is not None or media.video_path.stat().st_size > max_tg_bytes:
                     p1, p2 = _build_hq_fit_2pass_cmds(
                         media.video_path,
                         output_video,
@@ -768,6 +1124,20 @@ async def ingest_url_to_channel(
             episode=parsed.episode,
             channel_id=target_chat_id,
         )
+        await publish_showcase_card(
+            bot=bot,
+            settings=settings,
+            movie_id=movie_id,
+            title=parsed.title,
+            year=parsed.year,
+            genre=parsed.genre,
+            quality=quality_tag,
+            content_type=parsed.content_type,
+            series_name=parsed.series_name,
+            season=parsed.season,
+            episode=parsed.episode,
+            vault_chat_id=target_chat_id,
+        )
         if settings.cf_sync_url and settings.cf_sync_secret and file_id:
             try:
                 sync_endpoint = f"{settings.cf_sync_url.rstrip('/')}/sync"
@@ -799,5 +1169,3 @@ async def ingest_url_to_channel(
             preset_used=active_preset,
             subtitle_translated=translated_flag,
         )
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)

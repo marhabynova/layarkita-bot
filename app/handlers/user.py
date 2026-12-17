@@ -1,5 +1,6 @@
 """User-facing movie browsing, search, inline query, ticket status, and watch handlers."""
 
+import asyncio
 import logging
 import time
 from datetime import UTC, datetime
@@ -26,6 +27,7 @@ from app.config import Settings
 from app.db.base import Database, Movie, SeriesSummary
 from app.handlers.affiliate_gate import send_affiliate_gate
 from app.handlers.delivery import deliver_movie
+from app.services.trending_pipeline import fulfill_user_request
 
 logger = logging.getLogger(__name__)
 router = Router(name="user")
@@ -657,8 +659,10 @@ async def cb_invite(
 
 
 @router.message(Command("request"))
-async def cmd_request_movie(message: Message, db: Database) -> None:
-    """Allow users to request a missing movie title."""
+async def cmd_request_movie(
+    message: Message, bot: Bot, db: Database, settings: Settings
+) -> None:
+    """Fulfill a user's movie/series request immediately from catalog or background pipeline."""
     if not message.from_user:
         return
     parts = (message.text or "").split(maxsplit=1)
@@ -666,10 +670,30 @@ async def cmd_request_movie(message: Message, db: Database) -> None:
     if len(query) < 2:
         await message.answer("Gunakan: <code>/request Judul Film (Tahun)</code>", parse_mode="HTML")
         return
+
+    existing, total = await db.search_movies(query[:120], limit=PAGE_SIZE, offset=0)
+    if existing:
+        await message.answer(
+            f"✅ <b>{escape(query[:120])}</b> sudah tersedia di katalog ({total} item):",
+            reply_markup=_movies_keyboard(existing, total, 0, "p:s"),
+            parse_mode="HTML",
+        )
+        return
+
     await db.add_movie_request(message.from_user.id, query[:120])
     await message.answer(
-        f"Permintaan film <b>{escape(query[:120])}</b> dicatat. Akan segera ditambahkan.",
+        f"⏳ Permintaan <b>{escape(query[:120])}</b> dicatat. "
+        "Bot sedang mencari sumber Sub Indo / Dub Indo yang jernih dan akan mengabari kamu jika langsung ketemu.",
         parse_mode="HTML",
+    )
+    asyncio.create_task(
+        fulfill_user_request(
+            bot=bot,
+            db=db,
+            settings=settings,
+            chat_id=message.chat.id,
+            query=query[:120],
+        )
     )
 
 

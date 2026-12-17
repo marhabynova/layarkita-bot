@@ -24,8 +24,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="anime",
         title="Layarkita — Anime",
         description=(
-            "Katalog serial dan film Anime dengan takarir Bahasa Indonesia.\n"
-            "Cari judul dan putar episode lengkap melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Anime Layarkita.\n"
+            "Streaming resmi dan pencarian lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=110,
     ),
@@ -33,8 +33,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="drakor",
         title="Layarkita — Drakor",
         description=(
-            "Arsip Drama Korea pilihan dengan takarir Bahasa Indonesia.\n"
-            "Telusuri daftar episode tersusun rapi melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Drama Korea Layarkita.\n"
+            "Streaming resmi dan daftar episode lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=82,
     ),
@@ -42,8 +42,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="donghua",
         title="Layarkita — Donghua",
         description=(
-            "Katalog serial animasi 3D (Donghua) dengan takarir Bahasa Indonesia.\n"
-            "Putar episode berurutan dan terkurasi melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Donghua Layarkita.\n"
+            "Streaming resmi dan daftar episode lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=122,
     ),
@@ -51,8 +51,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="dracin",
         title="Layarkita — Dracin",
         description=(
-            "Koleksi Drama China (Wuxia, Kolosal, Modern) takarir Bahasa Indonesia.\n"
-            "Akses katalog serial lengkap melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Drama China Layarkita.\n"
+            "Streaming resmi dan daftar episode lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=105,
     ),
@@ -60,8 +60,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="action",
         title="Layarkita — Action",
         description=(
-            "Koleksi film Box Office Action, Crime, dan Thriller pilihan.\n"
-            "Cari dan tonton judul lengkap melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Film Action & Thriller Layarkita.\n"
+            "Streaming resmi dan pencarian lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=94,
     ),
@@ -69,8 +69,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="horror",
         title="Layarkita — Horror",
         description=(
-            "Arsip film Horror, Mystery, dan Thriller psikologis pilihan.\n"
-            "Akses seluruh koleksi melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Film Horror & Mystery Layarkita.\n"
+            "Streaming resmi dan pencarian lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=66,
     ),
@@ -78,8 +78,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="scifi",
         title="Layarkita — Sci-Fi",
         description=(
-            "Koleksi film Sci-Fi, Fantasi Epik, dan Fiksi Ilmiah pilihan.\n"
-            "Telusuri judul favoritmu melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Film Sci-Fi & Fantasi Layarkita.\n"
+            "Streaming resmi dan pencarian lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=195,
     ),
@@ -87,8 +87,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="comedy",
         title="Layarkita — Comedy",
         description=(
-            "Koleksi film Komedi dan Keluarga pilihan.\n"
-            "Akses katalog tontonan lengkap melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Film Komedi & Keluarga Layarkita.\n"
+            "Streaming resmi dan pencarian lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=148,
     ),
@@ -96,8 +96,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="romance",
         title="Layarkita — Romance",
         description=(
-            "Arsip film Drama dan Romantis pilihan.\n"
-            "Putar judul pilihanmu langsung melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Film Drama & Romantis Layarkita.\n"
+            "Streaming resmi dan pencarian lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=88,
     ),
@@ -105,8 +105,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="dubindo",
         title="Layarkita — Dub Indo",
         description=(
-            "Koleksi film dan serial dengan audio Bahasa Indonesia (Dubbing).\n"
-            "Akses katalog lengkap melalui @LayarkitaBot."
+            "Private Vault Storage — Arsip Audio Bahasa Indonesia Layarkita.\n"
+            "Streaming resmi dan pencarian lengkap tersedia melalui @LayarkitaBot."
         ),
         hue_mod=220,
     ),
@@ -114,8 +114,8 @@ CHANNEL_CATEGORIES: tuple[ChannelCategory, ...] = (
         key="main",
         title="Layarkita — Pusat",
         description=(
-            "Gerbang resmi dan indeks pembaruan katalog Layarkita.\n"
-            "Akses pencarian film dan serial lengkap melalui @LayarkitaBot."
+            "Katalog resmi & pembaruan rilis Layarkita.\n"
+            "Klik tombol pada setiap judul untuk private stream melalui @LayarkitaBot."
         ),
         hue_mod=100,
     ),

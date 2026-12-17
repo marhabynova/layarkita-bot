@@ -11,6 +11,7 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, Update
@@ -68,8 +69,20 @@ def build_dispatcher(db: Database, settings: Settings) -> Dispatcher:
 
 
 def build_bot(settings: Settings) -> Bot:
-    """Create aiogram Bot with optional SOCKS5/HTTP proxy session."""
-    session = AiohttpSession(proxy=settings.telegram_proxy) if settings.telegram_proxy else None
+    """Create aiogram Bot with optional SOCKS5/HTTP proxy and Local Bot API server."""
+    api = (
+        TelegramAPIServer.from_base(settings.telegram_api_base.rstrip("/"), is_local=True)
+        if settings.telegram_api_base
+        else None
+    )
+    if api and settings.telegram_proxy:
+        session = AiohttpSession(proxy=settings.telegram_proxy, api=api)
+    elif api:
+        session = AiohttpSession(api=api)
+    elif settings.telegram_proxy:
+        session = AiohttpSession(proxy=settings.telegram_proxy)
+    else:
+        session = None
     return Bot(
         token=settings.bot_token,
         session=session,

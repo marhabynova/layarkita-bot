@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import re
+import subprocess
+import wave
 from pathlib import Path
 
 import edge_tts
@@ -36,15 +38,47 @@ def parse_srt_timestamp_ms(ts: str) -> int:
 
 
 def _detect_whisper_device() -> tuple[str, str]:
-    """Return (device, compute_type) preferring CUDA float16 when available."""
+    """Return (device, compute_type) preferring CUDA float16 only when cuBLAS is loadable."""
+    import ctypes
+
     try:
         import ctranslate2
 
         if ctranslate2.get_cuda_device_count() > 0:
+            ctypes.CDLL("libcublas.so.12")
+            ctypes.CDLL("libcudnn.so.9")
             return "cuda", "float16"
     except (ImportError, RuntimeError, OSError) as exc:
         logger.debug("CUDA whisper check skipped (%s); using CPU.", exc)
     return "cpu", "int8"
+
+
+def _extract_16k_mono_float32(video_path: Path, wav_path: Path) -> object:
+    """Decode audio via ffmpeg to 16kHz mono float32 numpy array (bypasses PyAV metadata_errors)."""
+    import numpy as np
+
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "wav",
+            str(wav_path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    with wave.open(str(wav_path), "rb") as wf:
+        pcm = wf.readframes(wf.getnframes())
+    return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
 
 def _sync_transcribe_to_srt(
@@ -55,14 +89,25 @@ def _sync_transcribe_to_srt(
     """Synchronously transcribe speech from video_path to an SRT file using faster-whisper."""
     try:
         from faster_whisper import WhisperModel
+        from huggingface_hub import snapshot_download
     except ImportError:
         logger.warning("faster-whisper not installed; skipping AI subtitle generation.")
         return None
 
     device, compute_type = _detect_whisper_device()
+    tmp_wav = output_srt.with_suffix(".16k.wav")
     try:
-        model = WhisperModel(model_size, device=device, compute_type=compute_type)
-        segments, _ = model.transcribe(str(video_path), vad_filter=True, beam_size=5)
+        audio_arr = _extract_16k_mono_float32(video_path, tmp_wav)
+        model_dir = snapshot_download(f"Systran/faster-whisper-{model_size}", token=False)
+        try:
+            model = WhisperModel(model_dir, device=device, compute_type=compute_type)
+            segments, _ = model.transcribe(audio_arr, vad_filter=True, beam_size=5)
+        except (RuntimeError, OSError) as cuda_exc:
+            if device != "cuda":
+                raise
+            logger.warning("CUDA Whisper failed (%s); falling back to CPU int8.", cuda_exc)
+            model = WhisperModel(model_dir, device="cpu", compute_type="int8")
+            segments, _ = model.transcribe(audio_arr, vad_filter=True, beam_size=5)
         cues: list[SubtitleCue] = []
         for idx, seg in enumerate(segments, start=1):
             text = str(seg.text or "").strip()
@@ -74,9 +119,11 @@ def _sync_transcribe_to_srt(
             return None
         output_srt.write_text(render_srt(cues), encoding="utf-8")
         return output_srt
-    except (RuntimeError, OSError, ValueError) as exc:
+    except (RuntimeError, OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         logger.warning("faster-whisper transcription failed for %s: %s", video_path.name, exc)
         return None
+    finally:
+        tmp_wav.unlink(missing_ok=True)
 
 
 async def generate_srt_from_video(

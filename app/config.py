@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     webhook_secret: str = ""
     port: int = 7860
     telegram_proxy: str = ""
+    telegram_api_base: str = ""
     expose_docs: bool = False
     webapp_url: str = ""
 
@@ -67,7 +68,7 @@ class Settings(BaseSettings):
     prowlarr_api_key: str = ""
     qbittorrent_url: str = "http://127.0.0.1:8099"
     enable_id_site_sync: bool = True
-    enable_prowlarr_sync: bool = True
+    enable_prowlarr_sync: bool = False
     cf_sync_url: str = ""
     cf_sync_secret: str = ""
     trending_queries: Annotated[list[str], NoDecode] = [

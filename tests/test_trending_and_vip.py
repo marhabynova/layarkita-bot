@@ -1,5 +1,7 @@
 """Tests for automated trending discovery, duplicate-skipping, and multi-platform affiliates."""
 
+from pathlib import Path
+from typing import Self
 from unittest.mock import AsyncMock
 
 import pytest
@@ -77,7 +79,7 @@ async def test_trending_sync_skips_existing_and_ingests_new(
         results = await trending_pipeline.run_trending_sync(
             bot=AsyncMock(),
             db=db,
-            settings=Settings(storage_channel_id=-100123),
+            settings=Settings(storage_channel_id=-100123, enable_prowlarr_sync=False),
             limit=2,
         )
         assert len(results) == 1
@@ -109,6 +111,22 @@ def test_interleave_sources_round_robin_and_dedup() -> None:
     assert [m.title for m in merged] == ["Film A", "Film B", "Film C"]
 
 
+def test_interleave_sources_picks_best_quality_on_duplicate_title() -> None:
+    dm_low = trending_pipeline.TrendingCandidate(
+        "https://www.dailymotion.com/video/x1",
+        "Solo Leveling",
+        "Solo Leveling | Anime | 480p",
+    )
+    opl_best = trending_pipeline.TrendingCandidate(
+        "https://oploverz.xin/series/solo-leveling",
+        "Solo Leveling",
+        "Solo Leveling | Anime, Sub Indo | 1080p",
+    )
+    merged = trending_pipeline._interleave_sources([[dm_low], [opl_best]], limit=5)
+    assert len(merged) == 1
+    assert merged[0].url == opl_best.url
+
+
 def test_extract_titles_from_id_html_filters_noise_and_suffixes() -> None:
     sample_html = """
     <html><body>
@@ -124,8 +142,329 @@ def test_extract_titles_from_id_html_filters_noise_and_suffixes() -> None:
 
 
 def test_settings_sync_defaults() -> None:
-    s = Settings(storage_channel_id=-100123)
+    s = Settings(storage_channel_id=-100123, _env_file=None)
     assert s.prowlarr_url == "http://127.0.0.1:9696"
     assert s.qbittorrent_url == "http://127.0.0.1:8099"
     assert s.enable_id_site_sync is True
-    assert s.enable_prowlarr_sync is True
+    assert s.enable_prowlarr_sync is False
+
+
+async def test_discover_from_id_sites_scans_multiple_sites_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeResp:
+        def __init__(self, html: str) -> None:
+            self.status_code = 200
+            self.text = html + (" " * 5500)
+
+    site1_html = "".join(
+        f'<h2 class="entry-title"><a href="https://s1/{i}">SiteOne Title {i}</a></h2>'
+        for i in range(1, 9)
+    )
+    site2_html = '<h2 class="entry-title"><a href="https://s2/1">SiteTwo Exclusive</a></h2>'
+
+    class _FakeSession:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, url: str, **_: object) -> _FakeResp:
+            if "site1" in url:
+                return _FakeResp(site1_html)
+            return _FakeResp(site2_html)
+
+    async def _fake_bstation(_session: object, title: str) -> str:
+        return f"https://www.bilibili.tv/id/play/{title.replace(' ', '_')}"
+
+    monkeypatch.setattr(trending_pipeline, "AsyncSession", _FakeSession)
+    monkeypatch.setattr(
+        trending_pipeline,
+        "_ID_SITE_SOURCES",
+        {"anime": ("Anime, Action", ("https://site1.test/", "https://site2.test/"))},
+    )
+    monkeypatch.setattr(trending_pipeline, "_find_verified_bstation_url", _fake_bstation)
+
+    results = await trending_pipeline._discover_from_id_sites(
+        Settings(storage_channel_id=-100123, enable_id_site_sync=True, _env_file=None),
+        limit=12,
+    )
+    titles = [r.title for r in results]
+    assert "SiteOne Title 1" in titles
+    assert "SiteTwo Exclusive" in titles
+
+
+async def test_discover_archive_movies_by_genre_returns_diverse_genres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeResp:
+        def __init__(self, payload: dict[str, object]) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, url: str, **_: object) -> _FakeResp:
+            for genre in ("horror", "sci-fi", "action"):
+                if genre in url.lower():
+                    return _FakeResp(
+                        {
+                            "response": {
+                                "docs": [
+                                    {
+                                        "identifier": f"sample_{genre}_1",
+                                        "title": f"Classic {genre.title()} Movie",
+                                        "year": "1968",
+                                    }
+                                ]
+                            }
+                        }
+                    )
+            return _FakeResp({"response": {"docs": []}})
+
+    monkeypatch.setattr(trending_pipeline, "AsyncSession", _FakeSession)
+    results = await trending_pipeline._discover_archive_movies_by_genre(limit=6)
+    urls = [r.url for r in results]
+    assert any("archive.org/details/sample_horror_1" in u for u in urls)
+    assert any("archive.org/details/sample_action_1" in u for u in urls)
+
+
+async def test_seed_prowlarr_popular_catalog_queues_best_seeded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posted: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: object, status: int = 200) -> None:
+            self.status_code = status
+            self._payload = payload
+
+        def json(self) -> object:
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, url: str, **_: object) -> _FakeResp:
+            if "/api/v2/torrents/info" in url:
+                return _FakeResp([])
+            return _FakeResp(
+                [
+                    {
+                        "title": "Huge Pack (2025) 1080p",
+                        "seeders": 99,
+                        "size": 5_000_000_000,
+                        "magnetUrl": "magnet:?xt=urn:btih:huge",
+                    },
+                    {
+                        "title": "Dune Awakening (2025) 1080p WEB-DL",
+                        "seeders": 25,
+                        "size": 950_000_000,
+                        "magnetUrl": "magnet:?xt=urn:btih:good1",
+                    },
+                ]
+            )
+
+        async def post(self, url: str, data: dict[str, object] | None = None, **_: object) -> _FakeResp:
+            posted.append({"url": url, "data": data})
+            return _FakeResp({}, status=200)
+
+    class _FakeDB:
+        async def movie_exists_by_title(self, _t: str) -> bool:
+            return False
+
+    monkeypatch.setattr(trending_pipeline, "AsyncSession", _FakeSession)
+    queued = await trending_pipeline._seed_prowlarr_popular_catalog(
+        _FakeDB(),  # type: ignore[arg-type]
+        Settings(
+            storage_channel_id=-100123,
+            enable_prowlarr_sync=True,
+            prowlarr_api_key="test-key",
+            _env_file=None,
+        ),
+        max_queue=2,
+    )
+    assert queued >= 1
+    assert any("magnet:?xt=urn:btih:good1" in str(p["data"]) for p in posted)
+    assert not any("huge" in str(p["data"]) for p in posted)
+
+
+async def test_fetch_live_viral_titles_extracts_itunes_and_anilist() -> None:
+    class _FakeResp:
+        def __init__(self, payload: object) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self) -> object:
+            return self._payload
+
+    class _FakeSession:
+        async def get(self, url: str, **_: object) -> _FakeResp:
+            if "itunes.apple.com" in url:
+                return _FakeResp(
+                    {
+                        "feed": {
+                            "entry": [
+                                {"im:name": {"label": "Spider-Man: Brand New Day"}},
+                                {"im:name": {"label": "Paper Tiger"}},
+                            ]
+                        }
+                    }
+                )
+            if "tvmaze.com" in url:
+                return _FakeResp([{"show": {"name": "Viral K-Drama"}}])
+            return _FakeResp([])
+
+        async def post(self, _url: str, **_: object) -> _FakeResp:
+            return _FakeResp(
+                {
+                    "data": {
+                        "Page": {
+                            "media": [
+                                {"title": {"english": "Solo Leveling Season 2"}},
+                            ]
+                        }
+                    }
+                }
+            )
+
+    items = await trending_pipeline._fetch_live_viral_titles(_FakeSession())  # type: ignore[arg-type]
+    assert ("film", "2000", "Spider-Man: Brand New Day") in items
+    assert ("drakor", "5000", "Viral K-Drama") in items
+    assert ("anime", "5070", "Solo Leveling Season 2") in items
+
+
+async def test_ingest_qbit_defers_too_long_movies_without_botapi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vid = tmp_path / "Long.Movie.2026.mp4"
+    vid.write_bytes(b"x")
+    posted: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: object, status: int = 200) -> None:
+            self.status_code = status
+            self._payload = payload
+
+        def json(self) -> object:
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, _url: str, **_: object) -> _FakeResp:
+            return _FakeResp(
+                [
+                    {
+                        "hash": "abc123",
+                        "category": "layarkita_film",
+                        "progress": 1.0,
+                        "content_path": str(vid),
+                    }
+                ]
+            )
+
+        async def post(self, url: str, data: dict[str, object] | None = None, **_: object) -> _FakeResp:
+            posted.append({"url": url, "data": data})
+            return _FakeResp({}, status=200)
+
+    async def _too_long(**_kw: object) -> object:
+        raise ValueError("Durasi 5000s terlalu panjang untuk batas 50MB Bot API")
+
+    monkeypatch.setattr(trending_pipeline, "AsyncSession", _FakeSession)
+    monkeypatch.setattr(trending_pipeline, "ingest_local_file_to_channel", _too_long)
+
+    res = await trending_pipeline.ingest_completed_qbit_downloads(
+        bot=AsyncMock(),
+        db=AsyncMock(),
+        settings=Settings(
+            storage_channel_id=-100123,
+            enable_prowlarr_sync=True,
+            _env_file=None,
+        ),
+        limit=2,
+    )
+    assert res == []
+    assert any("setCategory" in str(p["url"]) and "deferred_2gb" in str(p["data"]) for p in posted)
+
+
+async def test_ingest_oploverz_series_refuses_gap_starting_at_ep11(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeResp:
+        status_code = 200
+        url = "https://oploverz.xin/series/test-show"
+        text = '<a href="/series/test-show/episode/11">Ep 11</a>'
+
+    class _FakeSession:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, _url: str, **_: object) -> _FakeResp:
+            return _FakeResp()
+
+    class _FakeDB:
+        async def list_series_episodes(self, _name: str) -> list[object]:
+            return []
+
+    monkeypatch.setattr(trending_pipeline, "AsyncSession", _FakeSession)
+    res = await trending_pipeline.ingest_oploverz_series(
+        bot=AsyncMock(),
+        db=_FakeDB(),  # type: ignore[arg-type]
+        settings=Settings(storage_channel_id=-100123, _env_file=None),
+        series_url="https://oploverz.xin/series/test-show",
+        series_caption="Test Show | Anime, Sub Indo | 720p",
+        max_episodes=4,
+    )
+    assert res == []
+
+
+async def test_ingest_oploverz_series_skips_season_gt1_without_season1() -> None:
+    class _FakeDB:
+        async def list_series_episodes(self, _name: str) -> list[object]:
+            return []
+
+    res = await trending_pipeline.ingest_oploverz_series(
+        bot=AsyncMock(),
+        db=_FakeDB(),  # type: ignore[arg-type]
+        settings=Settings(storage_channel_id=-100123, _env_file=None),
+        series_url="https://oploverz.xin/series/iruma-s4",
+        series_caption="Welcome To Demon School S4 | Anime, Sub Indo | 720p",
+        max_episodes=4,
+    )
+    assert res == []

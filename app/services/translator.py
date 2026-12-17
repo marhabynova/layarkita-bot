@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 from deep_translator import GoogleTranslator
 from deep_translator.exceptions import BaseError as TranslatorError
+from deep_translator.exceptions import TooManyRequests
 
 from app.config import Settings
 
@@ -83,6 +84,8 @@ async def _translate_batch_llm(
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]
     except (httpx.HTTPError, KeyError, ValueError) as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+            globals()["_LLM_DISABLED"] = True
         logger.warning("LLM translation failed (%s), falling back to free translator.", exc)
         return None
 
@@ -96,8 +99,15 @@ async def _translate_batch_llm(
     return translated
 
 
+_LLM_DISABLED: bool = False
+_FREE_RATE_LIMITED: bool = False
+
+
 def _translate_batch_free_sync(texts: list[str], target_lang: str) -> list[str]:
     """Translate a batch of lines synchronously using free GoogleTranslator."""
+    global _FREE_RATE_LIMITED
+    if _FREE_RATE_LIMITED:
+        return list(texts)
     translator = GoogleTranslator(source="auto", target=target_lang)
     joined = "\n|||\n".join(t.replace("\n", " ") for t in texts)
     try:
@@ -105,14 +115,21 @@ def _translate_batch_free_sync(texts: list[str], target_lang: str) -> list[str]:
         parts = [p.strip() for p in result.split("|||")]
         if len(parts) == len(texts):
             return parts
-    except (TranslatorError, OSError, ValueError) as exc:
+    except (TranslatorError, TooManyRequests, OSError, ValueError) as exc:
         logger.warning("Batch free translation failed: %s", exc)
+        if isinstance(exc, TooManyRequests):
+            _FREE_RATE_LIMITED = True
+            return list(texts)
 
-    # Line-by-line fallback if delimiter was altered
+    # Line-by-line fallback only if delimiter was altered (capped to avoid rate-limit stalls)
     out: list[str] = []
     for t in texts:
         try:
             out.append(translator.translate(t) or t)
+        except TooManyRequests:
+            _FREE_RATE_LIMITED = True
+            out.extend(texts[len(out) :])
+            break
         except (TranslatorError, OSError, ValueError):
             out.append(t)
     return out
@@ -124,9 +141,10 @@ async def translate_texts(
     """Translate a list of strings using LLM if configured, else free GoogleTranslator."""
     if not texts:
         return []
-    llm_result = await _translate_batch_llm(texts, target_lang, settings)
-    if llm_result is not None:
-        return llm_result
+    if not _LLM_DISABLED:
+        llm_result = await _translate_batch_llm(texts, target_lang, settings)
+        if llm_result is not None:
+            return llm_result
     return await asyncio.to_thread(_translate_batch_free_sync, texts, target_lang)
 
 
@@ -145,6 +163,8 @@ async def translate_subtitle_file(
         return dest_path
 
     for start in range(0, len(cues), batch_size):
+        if _FREE_RATE_LIMITED and (_LLM_DISABLED or not settings.translate_api_url):
+            break
         chunk = cues[start : start + batch_size]
         translated = await translate_texts([c.text for c in chunk], target_lang, settings)
         for cue, new_text in zip(chunk, translated, strict=True):
