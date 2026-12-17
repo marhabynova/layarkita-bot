@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     default_quality_preset: Literal["fast", "enhance", "upscale_1080p"] = "fast"
     auto_translate_subtitles: bool = True
     target_subtitle_lang: str = "id"
+    enable_ai_whisper_sub: bool = True
+    whisper_model_size: str = "small"
+    enable_ai_dubbing: bool = True
+    ai_dub_voice: str = "id-ID-ArdiNeural"
     translate_api_url: str = ""
     translate_api_key: str = ""
     translate_model: str = "gpt-4o-mini"
@@ -59,6 +63,13 @@ class Settings(BaseSettings):
     enable_auto_trending: bool = False
     auto_trending_interval_hours: int = 6
     auto_trending_batch: int = 2
+    prowlarr_url: str = "http://127.0.0.1:9696"
+    prowlarr_api_key: str = ""
+    qbittorrent_url: str = "http://127.0.0.1:8099"
+    enable_id_site_sync: bool = True
+    enable_prowlarr_sync: bool = True
+    cf_sync_url: str = ""
+    cf_sync_secret: str = ""
     trending_queries: Annotated[list[str], NoDecode] = [
         "drakor terbaru sub indo trailer",
         "dracin terbaru sub indo trailer",

@@ -191,6 +191,59 @@ async def cmd_bind_status(message: Message, settings: Settings) -> None:
     await message.answer(_format_bind_checklist(settings), parse_mode="HTML")
 
 
+@router.message(Command("share"))
+async def cmd_share_kit(
+    message: Message, bot: Bot, db: Database, settings: Settings
+) -> None:
+    """Generate clean social media deep-links and ready-to-post captions."""
+    if not _is_admin(message, settings):
+        return
+    me = await bot.get_me()
+    uname = me.username or "LayarkitaBot"
+    parts = (message.text or "").split(maxsplit=1)
+    query = parts[1].strip() if len(parts) > 1 else ""
+
+    lines: list[str] = [f"📣 <b>Link Siap Sebar Sosmed (@{escape(uname)})</b>\n"]
+    if query:
+        movies, _ = await db.search_movies(query, limit=5, offset=0)
+        if movies:
+            for m in movies:
+                if m.content_type == "series" and m.series_name:
+                    link = f"https://t.me/{uname}?start=ser_{m.id}"
+                    ep_link = f"https://t.me/{uname}?start=w_{m.id}"
+                    lines.append(
+                        f"• <b>{escape(m.series_name)}</b>\n"
+                        f"  Semua Eps: <code>{link}</code>\n"
+                        f"  Langsung Eps {m.episode or 1:02d}: <code>{ep_link}</code>"
+                    )
+                else:
+                    link = f"https://t.me/{uname}?start=w_{m.id}"
+                    lines.append(f"• <b>{escape(m.title)}</b>: <code>{link}</code>")
+            lines.append("")
+        else:
+            lines.append(f"<i>Judul '{escape(query)}' belum ada di katalog.</i>\n")
+
+    lines.extend(
+        [
+            f"• <b>Menu Utama (Bio Link):</b> <code>https://t.me/{uname}</code>",
+            f"• <b>Film Lepas:</b> <code>https://t.me/{uname}?start=movies</code>",
+            f"• <b>Semua Series:</b> <code>https://t.me/{uname}?start=series</code>",
+        ]
+    )
+    for key in ("anime", "drakor", "donghua", "dracin", "action", "horror", "scifi", "comedy", "romance", "dubindo"):
+        lines.append(f"• <b>{key.title()}:</b> <code>https://t.me/{uname}?start=cat_{key}</code>")
+
+    if settings.force_sub_invite_url:
+        lines.append(f"\n• <b>Channel Pusat:</b> <code>{escape(settings.force_sub_invite_url)}</code>")
+
+    lines.append(
+        "\n📝 <b>Template Caption Sosmed (TikTok / X / Reels):</b>\n"
+        "<code>Nonton sub Indo rapi per season & episode tanpa pop-up iklan.\n"
+        f"Pilih judul & kategori langsung di Telegram: https://t.me/{uname}</code>"
+    )
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 async def _resolve_chat_ref(bot: Bot, ref: str) -> int:
     clean = ref.strip()
     if clean.startswith("https://t.me/"):
@@ -330,6 +383,8 @@ async def cmd_admin_help(message: Message, settings: Settings) -> None:
         "• <code>/setpipeline preset translate</code> — Ubah preset default\n"
         "• <code>/requests</code> — Lihat permintaan film dari user\n"
         "• <code>/broadcast teks</code> (atau reply pesan) — Kirim promo/info ke semua user\n"
+        "• <code>/share [judul/id]</code> — Generate link & caption rapi siap sebar di sosmed\n"
+        "• <code>/bindstatus</code> — Status 11 channel kategori\n"
         "• <code>/stats</code> — Statistik film, user, referral & konversi\n\n"
         "📥 <b>Auto-Index Film:</b>\n"
         "Upload/forward video ke Storage Channel dengan format caption:\n"

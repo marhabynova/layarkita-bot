@@ -107,3 +107,25 @@ def test_interleave_sources_round_robin_and_dedup() -> None:
     ]
     merged = trending_pipeline._interleave_sources([s1, s2], limit=5)
     assert [m.title for m in merged] == ["Film A", "Film B", "Film C"]
+
+
+def test_extract_titles_from_id_html_filters_noise_and_suffixes() -> None:
+    sample_html = """
+    <html><body>
+      <h2 class="entry-title"><a href="https://v21.kuramanime.how/anime/1">Solo Leveling Episode 12 Sub Indo</a></h2>
+      <h3 class="title"><a href="https://z4.idlixku.com/movie/2">Exhuma (2024) Subtitle Indonesia</a></h3>
+      <h2 class="entry-title"><a href="https://v21.kuramanime.how/genre">Kuramanime Slot Gacor</a></h2>
+      <a title="Official Trailer 2025" href="https://example.com/trailer">Official Trailer</a>
+      <a title="Moving (2023) Ep 5 Sub Indo" href="https://nodrakor.id/moving">Moving</a>
+    </body></html>
+    """
+    titles = trending_pipeline.extract_titles_from_id_html(sample_html, limit=10)
+    assert titles == ["Solo Leveling", "Exhuma", "Moving"]
+
+
+def test_settings_sync_defaults() -> None:
+    s = Settings(storage_channel_id=-100123)
+    assert s.prowlarr_url == "http://127.0.0.1:9696"
+    assert s.qbittorrent_url == "http://127.0.0.1:8099"
+    assert s.enable_id_site_sync is True
+    assert s.enable_prowlarr_sync is True

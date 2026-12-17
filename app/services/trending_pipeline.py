@@ -25,20 +25,96 @@ _BSTATION_ANIME_URL = "https://www.bilibili.tv/id/anime"
 _BSTATION_SEARCH_URL = "https://www.bilibili.tv/id/search-result?q="
 _TVMAZE_SHOWS_URL = "https://api.tvmaze.com/shows?page=0"
 
+_ID_SITE_SOURCES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "anime": (
+        "Anime, Action",
+        (
+            "https://v21.kuramanime.how/",
+            "https://oploverz.mov/",
+            "https://nimegami.id/",
+            "https://www.animebatch.id/",
+            "https://samehadaku.email/",
+            "https://otakudesu.cam/",
+        ),
+    ),
+    "drakor": (
+        "Drakor, Drama",
+        (
+            "https://nodrakor.id/",
+            "https://dutamovie21.club/",
+            "https://z4.idlixku.com/",
+        ),
+    ),
+    "film": (
+        "Action, Drama",
+        (
+            "https://z4.idlixku.com/",
+            "https://layarlk21.xyz/",
+            "https://lk21.pics/",
+            "https://filmapik.tv/",
+        ),
+    ),
+}
+
+_EPISODE_SUFFIX_RE = re.compile(
+    r"\s*(?:episode|eps?|ep)\s*\d+.*$|\s*sub\s*indo.*$|\s*subtitle\s*indonesia.*$|\s*batch.*$",
+    re.IGNORECASE,
+)
+_SITE_NOISE_WORDS: tuple[str, ...] = (
+    "kuramanime",
+    "oploverz",
+    "otakudesu",
+    "samehadaku",
+    "animebatch",
+    "nimegami",
+    "anoboy",
+    "idlix",
+    "layarkaca",
+    "lk21",
+    "rebahin",
+    "nodrakor",
+    "drakorindo",
+    "dutamovie",
+    "filmapik",
+    "ganool",
+    "pusatfilm",
+    "dunia21",
+    "cinema21",
+    "bioskopkeren",
+    "home",
+    "daftar",
+    "jadwal",
+    "genre",
+    "request",
+    "dmca",
+    "privacy",
+    "login",
+    "register",
+    "slot",
+    "gacor",
+    "togel",
+    "casino",
+    "judi",
+    "venusbet",
+)
+
 # High-demand blockbuster seeds combined with live scraped charts
 _TOP_BOX_OFFICE_SEEDS: tuple[tuple[str, str], ...] = (
     ("The Roundup Punishment", "Action, Crime"),
     ("Ip Man", "Action, Martial Arts"),
-    ("A Man Called Hero", "Action, Adventure"),
-    ("Train to Busan", "Action, Horror"),
-    ("Exhuma", "Horror, Mystery"),
-    ("The Raid", "Action, Crime"),
     ("John Wick", "Action, Thriller"),
+    ("The Raid", "Action, Crime"),
     ("Extraction", "Action, Thriller"),
-    ("Venom", "Action, Sci-Fi"),
-    ("Spider-Man", "Action, Adventure"),
-    ("Deadpool", "Action, Comedy"),
-    ("Godzilla", "Action, Sci-Fi"),
+    ("Exhuma", "Horror, Mystery"),
+    ("Train to Busan", "Horror, Action"),
+    ("Incantation", "Horror, Mystery"),
+    ("Deadpool", "Comedy, Action"),
+    ("Extreme Job", "Comedy, Crime"),
+    ("Your Name", "Romance, Anime"),
+    ("20th Century Girl", "Romance, Drama"),
+    ("Interstellar", "Sci-Fi, Drama"),
+    ("Dune", "Sci-Fi, Adventure"),
+    ("Godzilla", "Sci-Fi, Action"),
 )
 
 _TOP_DRAKOR_SEEDS: tuple[tuple[str, str], ...] = (
@@ -50,6 +126,8 @@ _TOP_DRAKOR_SEEDS: tuple[tuple[str, str], ...] = (
     ("Goblin", "Drakor, Fantasy"),
     ("Taxi Driver", "Drakor, Action"),
     ("Moving", "Drakor, Sci-Fi"),
+    ("All of Us Are Dead", "Drakor, Horror"),
+    ("Weak Hero Class 1", "Drakor, Action"),
 )
 
 _TOP_DRACIN_DONGHUA_SEEDS: tuple[tuple[str, str], ...] = (
@@ -57,8 +135,11 @@ _TOP_DRACIN_DONGHUA_SEEDS: tuple[tuple[str, str], ...] = (
     ("Soul Land", "Donghua, Fantasy"),
     ("Perfect World", "Donghua, Action"),
     ("A Mortal's Journey", "Donghua, Adventure"),
+    ("Renegade Immortal", "Donghua, Action"),
     ("Hidden Love", "Dracin, Romance"),
     ("Till the End of the Moon", "Dracin, Fantasy"),
+    ("Love Between Fairy and Devil", "Dracin, Romance"),
+    ("The Untamed", "Dracin, Fantasy"),
 )
 
 _TRAILING_YEAR_RE = re.compile(r"\s*\((?:19|20)\d{2}\)\s*$")
@@ -425,20 +506,175 @@ def _interleave_sources(
     return merged
 
 
+def extract_titles_from_id_html(raw_html: str, limit: int = 12) -> list[str]:
+    """Extract clean Anime/Drama/Film titles from Indonesian streaming/index HTML."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+    patterns = (
+        re.compile(r'<h[234][^>]*class="[^"]*(?:title|entry-title|judul)[^"]*"[^>]*>(?:<a[^>]*>)?([^<]{3,90})', re.IGNORECASE),
+        re.compile(r'<a[^>]+title="([^"]{3,90})"[^>]*href="https?://[^"]+"', re.IGNORECASE),
+        re.compile(r'<h[234][^>]*>\s*<a[^>]+>([^<]{3,90})</a>', re.IGNORECASE),
+    )
+    for pat in patterns:
+        for raw_t in pat.findall(raw_html):
+            clean = html.unescape(re.sub(r"<[^>]+>", "", raw_t)).strip()
+            clean = _EPISODE_SUFFIX_RE.sub("", clean).strip(" -:|[]")
+            clean = _TRAILING_YEAR_RE.sub("", clean).strip()
+            lower = clean.lower()
+            if (
+                len(clean) < 3
+                or len(clean) > 75
+                or lower in seen
+                or _is_trailer_or_junk(clean)
+                or any(noise in lower for noise in _SITE_NOISE_WORDS)
+            ):
+                continue
+            seen.add(lower)
+            candidates.append(clean)
+            if len(candidates) >= limit:
+                return candidates
+    return candidates
+
+
+async def _find_dailymotion_url(session: AsyncSession, query: str) -> str | None:
+    """Search Dailymotion for full episodes (<38m) matching query."""
+    q = quote_plus(f"{query} sub indo")
+    dm_url = (
+        "https://api.dailymotion.com/videos"
+        f"?search={q}&sort=relevance&longer_than=18&shorter_than=38"
+        "&limit=5&fields=id,title,duration,url"
+    )
+    try:
+        d_resp = await session.get(dm_url, timeout=8)
+        if d_resp.status_code != 200:
+            return None
+        for item in d_resp.json().get("list") or []:
+            vt = str(item.get("title") or "").strip()
+            vu = str(item.get("url") or "").strip()
+            dur = item.get("duration")
+            if vt and vu and not _is_trailer_or_junk(vt, dur) and _title_matches_query(vt, query):
+                return vu
+    except _NET_ERRS:
+        return None
+    return None
+
+
+async def _queue_prowlarr_torrent(
+    session: AsyncSession, settings: Settings, title: str, category: str
+) -> bool:
+    """Search Prowlarr (nyaa.si/1337x) and queue small seeded release in qBittorrent."""
+    if not settings.enable_prowlarr_sync or not settings.prowlarr_api_key or not settings.prowlarr_url:
+        return False
+    base = settings.prowlarr_url.rstrip("/")
+    qbit = settings.qbittorrent_url.rstrip("/")
+    try:
+        # Dedup against existing qBittorrent torrents
+        existing_resp = await session.get(f"{qbit}/api/v2/torrents/info", timeout=8)
+        if existing_resp.status_code == 200:
+            for existing in existing_resp.json():
+                if _title_matches_query(str(existing.get("name") or ""), title):
+                    return False
+
+        resp = await session.get(
+            f"{base}/api/v1/search?query={quote_plus(title)}&type=search",
+            headers={"X-Api-Key": settings.prowlarr_api_key},
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            return False
+        items = resp.json()
+        seeded = [
+            it
+            for it in items
+            if int(it.get("seeders") or 0) > 0
+            and 10_000_000 <= int(it.get("size") or 0) <= 1_500_000_000
+            and _title_matches_query(str(it.get("title") or ""), title)
+        ]
+        if not seeded:
+            return False
+        seeded.sort(key=lambda x: int(x.get("seeders") or 0), reverse=True)
+        dl_url = seeded[0].get("magnetUrl") or seeded[0].get("downloadUrl")
+        if not dl_url:
+            return False
+        q_resp = await session.post(
+            f"{qbit}/api/v2/torrents/add",
+            data={
+                "urls": str(dl_url),
+                "savepath": f"/home/aby/Unduhan/Layarkita_Sync/{category}",
+                "category": f"layarkita_{category}",
+            },
+            timeout=10,
+        )
+        return q_resp.status_code == 200
+    except _NET_ERRS as exc:
+        logger.debug("Prowlarr sync skipped for '%s': %s", title, exc)
+        return False
+
+
+async def _discover_from_id_sites(
+    settings: Settings, limit: int = 6
+) -> list[TrendingCandidate]:
+    """Discover latest titles from live Anime/Drama/Film mirrors and resolve playable streams."""
+    if not settings.enable_id_site_sync:
+        return []
+    candidates: list[TrendingCandidate] = []
+    seen: set[str] = set()
+    try:
+        async with AsyncSession(impersonate="chrome") as session:
+            for category, (genre_str, urls) in _ID_SITE_SOURCES.items():
+                if len(candidates) >= limit:
+                    break
+                extracted_titles: list[str] = []
+                for site_url in urls:
+                    try:
+                        resp = await session.get(site_url, timeout=8, allow_redirects=True)
+                        if resp.status_code == 200 and len(resp.text) > 5000:
+                            found = extract_titles_from_id_html(resp.text, limit=8)
+                            extracted_titles.extend(found)
+                            if len(extracted_titles) >= 8:
+                                break
+                    except _NET_ERRS:
+                        continue
+
+                for title in extracted_titles:
+                    if len(candidates) >= limit:
+                        break
+                    key = title.lower()
+                    if key in seen:
+                        continue
+                    resolved = await _find_verified_bstation_url(session, title)
+                    if not resolved and category in ("drakor", "anime"):
+                        resolved = await _find_dailymotion_url(session, title)
+                    if resolved:
+                        seen.add(key)
+                        candidates.append(
+                            TrendingCandidate(
+                                url=resolved,
+                                title=title,
+                                formatted_caption=f"{title} | {genre_str} | 720p",
+                            )
+                        )
+                    else:
+                        await _queue_prowlarr_torrent(session, settings, title, category)
+    except _NET_ERRS as exc:
+        logger.warning("Indonesian site discovery failed: %s", exc)
+    return candidates
+
+
 async def discover_trending_items(
     settings: Settings, limit: int = 8
 ) -> list[TrendingCandidate]:
     """Discover top-rated popular Anime, Box Office Movies, Drakor, and Dracin across specialized sites."""
-    _ = settings
     per_cat = max(3, (limit // 3) + 2)
-    anime_items, movie_items, drakor_items, dracin_items = await asyncio.gather(
+    anime_items, movie_items, drakor_items, dracin_items, id_site_items = await asyncio.gather(
         _discover_top_anime_bstation(limit=per_cat),
         _discover_box_office_movies(limit=per_cat),
         _discover_top_drakor(limit=per_cat),
         _discover_top_dracin_donghua(limit=per_cat),
+        _discover_from_id_sites(settings, limit=per_cat),
     )
     return _interleave_sources(
-        [anime_items, movie_items, drakor_items, dracin_items], limit=limit
+        [id_site_items, anime_items, movie_items, drakor_items, dracin_items], limit=limit
     )
 
 
@@ -533,7 +769,7 @@ async def run_trending_sync(
                     settings=settings,
                     url=cand.url,
                     series_caption=cand.formatted_caption,
-                    max_episodes=min(12, remaining + 6),
+                    max_episodes=min(3, remaining),
                 )
                 ingested.extend(ep_results[:remaining])
             else:
@@ -559,7 +795,7 @@ async def run_trending_sync(
                     ) as exc:
                         logger.warning("Trending ingest skipped for '%s': %s", cand.title, exc)
         else:
-            if await db.movie_exists_by_title(cand.title):
+            if await db.movie_exists_by_title(cand.title) or await db.list_series_episodes(cand.title):
                 continue
             try:
                 res = await ingest_url_to_channel(

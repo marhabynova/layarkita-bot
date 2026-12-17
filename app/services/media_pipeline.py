@@ -21,6 +21,7 @@ from curl_cffi.requests.exceptions import RequestException
 
 from app.config import Settings
 from app.db.base import Database
+from app.services.ai_dub_sub import apply_ai_dub_to_video, generate_srt_from_video
 from app.services.indexer import parse_movie_metadata
 from app.services.translator import translate_subtitle_file
 
@@ -559,17 +560,29 @@ async def ingest_url_to_channel(
         )
 
         is_dub = dub_indo_hint or is_dub_indo(media.title)
-        final_sub = None if is_dub else media.subtitle_path
+        native_dub = is_dub_indo(custom_title, media.title)
+        final_sub = None if native_dub else media.subtitle_path
+        sub_lang = media.subtitle_lang
+
+        if not native_dub and final_sub is None and settings.enable_ai_whisper_sub:
+            whisper_srt = await generate_srt_from_video(
+                media.video_path,
+                work_dir / "whisper_raw.srt",
+                model_size=settings.whisper_model_size,
+            )
+            if whisper_srt is not None:
+                final_sub = whisper_srt
+                sub_lang = "auto"
+
         if not is_dub and final_sub is None:
             raise ValueError(
                 "Subtitle Indonesia/EN tidak ditemukan (ditolak agar tidak upload video tanpa sub)."
             )
         translated_flag = False
         if (
-            not is_dub
+            final_sub is not None
             and should_translate
-            and final_sub is not None
-            and media.subtitle_lang != settings.target_subtitle_lang
+            and sub_lang != settings.target_subtitle_lang
             and final_sub.suffix.lower() in (".srt", ".vtt")
         ):
             translated_srt = work_dir / f"translated.{settings.target_subtitle_lang}.srt"
@@ -580,6 +593,20 @@ async def ingest_url_to_channel(
                 settings,
             )
             translated_flag = True
+
+        if is_dub and not native_dub and settings.enable_ai_dubbing and final_sub is not None:
+            dubbed_path = work_dir / "ai_dubbed.mp4"
+            dub_result = await apply_ai_dub_to_video(
+                media.video_path,
+                final_sub,
+                dubbed_path,
+                work_dir=work_dir,
+                voice=settings.ai_dub_voice,
+            )
+            if dub_result is not None:
+                media.video_path.unlink(missing_ok=True)
+                media.video_path = dub_result
+                final_sub = None
 
         max_tg_bytes = 46 * 1024 * 1024
         _, src_h, src_dur = await probe_video_dimensions(media.video_path)
@@ -673,6 +700,16 @@ async def ingest_url_to_channel(
 
         display_title = custom_title or media.title
         parsed = parse_movie_metadata(display_title, media.video_path.name)
+        if parsed.content_type == "series" and parsed.series_name:
+            existing_eps = await db.list_series_episodes(parsed.series_name)
+            if any(
+                (ep.season or 1) == (parsed.season or 1)
+                and (ep.episode or 1) == (parsed.episode or 1)
+                for ep in existing_eps
+            ):
+                raise ValueError(f"Episode sudah ada di katalog (duplikat dilewati): {parsed.title}")
+        elif await db.movie_exists_by_title(parsed.title):
+            raise ValueError(f"Judul sudah ada di katalog (duplikat dilewati): {parsed.title}")
         width, height, probed_dur = await probe_video_dimensions(output_video)
         duration_final = probed_dur or media.duration_sec or None
         if height and height >= 1000:
@@ -731,6 +768,30 @@ async def ingest_url_to_channel(
             episode=parsed.episode,
             channel_id=target_chat_id,
         )
+        if settings.cf_sync_url and settings.cf_sync_secret and file_id:
+            try:
+                sync_endpoint = f"{settings.cf_sync_url.rstrip('/')}/sync"
+                creq.post(
+                    sync_endpoint,
+                    headers={"X-Sync-Secret": settings.cf_sync_secret},
+                    json={
+                        "title": parsed.title,
+                        "year": parsed.year,
+                        "genre": parsed.genre,
+                        "quality": quality_tag,
+                        "file_id": file_id,
+                        "channel_message_id": sent.message_id,
+                        "channel_id": target_chat_id,
+                        "duration_sec": media.duration_sec,
+                        "content_type": parsed.content_type,
+                        "series_name": parsed.series_name,
+                        "season": parsed.season,
+                        "episode": parsed.episode,
+                    },
+                    timeout=10,
+                )
+            except (RequestException, OSError, ValueError) as exc:
+                logger.warning("CF Worker D1 sync failed (non-fatal): %s", exc)
         return IngestResult(
             movie_id=movie_id,
             title=parsed.title,

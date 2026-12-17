@@ -75,16 +75,27 @@ def _main_menu_kb(settings: Settings | None = None) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📺 Semua Series", callback_data="s:all:0"),
         ],
         [
-            InlineKeyboardButton(text="⛩ Anime", callback_data="s:Anime:0"),
-            InlineKeyboardButton(text="🇰🇷 Drakor", callback_data="s:Drakor:0"),
-            InlineKeyboardButton(text="🇨🇳 Donghua", callback_data="s:Donghua:0"),
+            InlineKeyboardButton(text="Anime", callback_data="s:Anime:0"),
+            InlineKeyboardButton(text="Drakor", callback_data="s:Drakor:0"),
+            InlineKeyboardButton(text="Donghua", callback_data="s:Donghua:0"),
+            InlineKeyboardButton(text="Dracin", callback_data="s:Dracin:0"),
+        ],
+        [
+            InlineKeyboardButton(text="Action", callback_data="g:Action:0"),
+            InlineKeyboardButton(text="Horror", callback_data="g:Horror:0"),
+            InlineKeyboardButton(text="Sci-Fi", callback_data="g:Sci-Fi:0"),
+        ],
+        [
+            InlineKeyboardButton(text="Comedy", callback_data="g:Comedy:0"),
+            InlineKeyboardButton(text="Romance", callback_data="g:Romance:0"),
+            InlineKeyboardButton(text="Dub Indo", callback_data="g:Dub Indo:0"),
         ],
         [
             InlineKeyboardButton(text="🔥 Terbaru", callback_data="p:r:0"),
             InlineKeyboardButton(text="⭐ Populer", callback_data="p:p:0"),
         ],
         [
-            InlineKeyboardButton(text="🏷 Genre", callback_data="genres"),
+            InlineKeyboardButton(text="🏷 Semua Genre", callback_data="genres"),
             InlineKeyboardButton(text="🎟 Tiket (12 Jam)", callback_data="ticket"),
         ],
     ]
@@ -144,10 +155,36 @@ def _series_list_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _episodes_keyboard(episodes: list[Movie]) -> InlineKeyboardMarkup:
+_EP_PAGE_SIZE = 16
+
+
+def _episodes_keyboard(
+    episodes: list[Movie], season: int | None = None, page: int = 0
+) -> tuple[InlineKeyboardMarkup, int, list[int]]:
+    """Build season-aware, paginated 2-column episode keyboard under Telegram's button limit."""
+    seasons = sorted({ep.season or 1 for ep in episodes})
+    active_season = season if season in seasons else seasons[0]
+    season_eps = [ep for ep in episodes if (ep.season or 1) == active_season]
+    anchor_id = episodes[0].id
+    total_pages = max(1, (len(season_eps) + _EP_PAGE_SIZE - 1) // _EP_PAGE_SIZE)
+    safe_page = max(0, min(page, total_pages - 1))
+    chunk = season_eps[safe_page * _EP_PAGE_SIZE : (safe_page + 1) * _EP_PAGE_SIZE]
+
     rows: list[list[InlineKeyboardButton]] = []
-    for idx in range(0, len(episodes), 2):
-        pair = episodes[idx : idx + 2]
+    if len(seasons) > 1:
+        for idx in range(0, len(seasons), 4):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=(f"• S{s} •" if s == active_season else f"Season {s}"),
+                        callback_data=f"eppage:{anchor_id}:{s}:0",
+                    )
+                    for s in seasons[idx : idx + 4]
+                ]
+            )
+
+    for idx in range(0, len(chunk), 2):
+        pair = chunk[idx : idx + 2]
         rows.append(
             [
                 InlineKeyboardButton(
@@ -158,13 +195,33 @@ def _episodes_keyboard(episodes: list[Movie]) -> InlineKeyboardMarkup:
                 for ep in pair
             ]
         )
+
+    if total_pages > 1:
+        ep_nav: list[InlineKeyboardButton] = []
+        if safe_page > 0:
+            ep_nav.append(
+                InlineKeyboardButton(
+                    text=f"‹ Eps Hal {safe_page}",
+                    callback_data=f"eppage:{anchor_id}:{active_season}:{safe_page - 1}",
+                )
+            )
+        if safe_page + 1 < total_pages:
+            ep_nav.append(
+                InlineKeyboardButton(
+                    text=f"Eps Hal {safe_page + 2} ›",
+                    callback_data=f"eppage:{anchor_id}:{active_season}:{safe_page + 1}",
+                )
+            )
+        if ep_nav:
+            rows.append(ep_nav)
+
     rows.append(
         [
             InlineKeyboardButton(text="‹ Daftar Series", callback_data="s:all:0"),
             InlineKeyboardButton(text="Menu Utama", callback_data="menu"),
         ]
     )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=rows), active_season, seasons
 
 
 def _movies_keyboard(
@@ -377,6 +434,20 @@ async def _main_menu_text(db: Database) -> str:
     )
 
 
+_SOSMED_CATEGORY_MAP: dict[str, tuple[str, str]] = {
+    "anime": ("series", "Anime"),
+    "drakor": ("series", "Drakor"),
+    "donghua": ("series", "Donghua"),
+    "dracin": ("series", "Dracin"),
+    "action": ("genre", "Action"),
+    "horror": ("genre", "Horror"),
+    "scifi": ("genre", "Sci-Fi"),
+    "comedy": ("genre", "Comedy"),
+    "romance": ("genre", "Romance"),
+    "dubindo": ("genre", "Dub Indo"),
+}
+
+
 @router.message(CommandStart())
 async def cmd_start(
     message: Message,
@@ -385,14 +456,15 @@ async def cmd_start(
     db: Database,
     settings: Settings,
 ) -> None:
-    """Handle /start and deep-links (/start w_<movie_id>)."""
+    """Handle /start and social deep-links (w_<id>, ser_<id>, cat_<key>, ref_<uid>)."""
     await state.clear()
     if message.from_user:
         await db.upsert_user(message.from_user.id, message.from_user.username)
 
     args = (message.text or "").split(maxsplit=1)
-    if len(args) > 1 and args[1].startswith("ref_") and args[1][4:].isdigit() and message.from_user:
-        referrer_id = int(args[1][4:])
+    payload = args[1].strip() if len(args) > 1 else ""
+    if payload.startswith("ref_") and payload[4:].isdigit() and message.from_user:
+        referrer_id = int(payload[4:])
         recorded = await db.record_referral(
             user_id=message.from_user.id,
             referrer_id=referrer_id,
@@ -409,7 +481,7 @@ async def cmd_start(
             except TelegramBadRequest:
                 pass
 
-    if len(args) > 1 and args[1].startswith("w_") and args[1][2:].isdigit() and message.from_user:
+    if payload.startswith("w_") and payload[2:].isdigit() and message.from_user:
         await _handle_watch_request(
             target=message,
             state=state,
@@ -419,9 +491,61 @@ async def cmd_start(
             user_id=message.from_user.id,
             username=message.from_user.username,
             chat_id=message.chat.id,
-            movie_id=int(args[1][2:]),
+            movie_id=int(payload[2:]),
         )
         return
+
+    if payload.startswith("ser_") and payload[4:].isdigit():
+        movie = await db.get_movie(int(payload[4:]))
+        if movie and movie.series_name:
+            await _show_series_episodes(message, db, movie.series_name)
+            return
+
+    if payload == "movies":
+        movies, total = await db.list_standalone_movies(limit=PAGE_SIZE, offset=0)
+        if movies:
+            await message.answer(
+                f"🎬 <b>Film Lepas / Box Office</b> ({total} film)",
+                reply_markup=_movies_keyboard(movies, total, 0, "p:m"),
+                parse_mode="HTML",
+            )
+            return
+
+    if payload == "series":
+        series_list, total = await db.list_series(limit=PAGE_SIZE, offset=0)
+        if series_list:
+            await message.answer(
+                f"📺 <b>Semua Series & Anime</b> ({total} judul)\nPilih judul untuk melihat daftar episode:",
+                reply_markup=_series_list_keyboard(series_list, total, 0, "all"),
+                parse_mode="HTML",
+            )
+            return
+
+    if payload.startswith("cat_"):
+        cat_key = payload[4:].strip().lower()
+        route = _SOSMED_CATEGORY_MAP.get(cat_key)
+        if route:
+            mode, label = route
+            if mode == "series":
+                series_list, total = await db.list_series(
+                    genre_filter=label, limit=PAGE_SIZE, offset=0
+                )
+                if series_list:
+                    await message.answer(
+                        f"📺 <b>Series {escape(label)}</b> ({total} judul)\nPilih judul untuk melihat episode:",
+                        reply_markup=_series_list_keyboard(series_list, total, 0, label),
+                        parse_mode="HTML",
+                    )
+                    return
+            else:
+                movies, total = await db.search_by_genre(label, limit=PAGE_SIZE, offset=0)
+                if movies:
+                    await message.answer(
+                        f"🏷 <b>Kategori: {escape(label)}</b> ({total} judul)",
+                        reply_markup=_movies_keyboard(movies, total, 0, f"g:{label}"),
+                        parse_mode="HTML",
+                    )
+                    return
 
     await message.answer(
         await _main_menu_text(db),
@@ -591,34 +715,51 @@ async def cb_browse_series(callback: CallbackQuery, db: Database) -> None:
     await callback.answer()
 
 
-async def _show_series_episodes(callback: CallbackQuery, db: Database, series_name: str) -> None:
+async def _show_series_episodes(
+    target: CallbackQuery | Message,
+    db: Database,
+    series_name: str,
+    season: int | None = None,
+    page: int = 0,
+) -> None:
     episodes = await db.list_series_episodes(series_name)
     if not episodes:
-        # Prefix fallback if callback_data truncated a very long series name
         all_series, _ = await db.list_series(limit=200, offset=0)
         match = next(
-            (s.series_name for s in all_series if s.series_name.lower().startswith(series_name.lower())),
+            (
+                s.series_name
+                for s in all_series
+                if s.series_name.lower().startswith(series_name.lower())
+            ),
             None,
         )
         if match:
             episodes = await db.list_series_episodes(match)
     if not episodes:
-        await callback.answer("Daftar episode tidak ditemukan.", show_alert=True)
+        if isinstance(target, CallbackQuery):
+            await target.answer("Daftar episode tidak ditemukan.", show_alert=True)
+        else:
+            await target.answer("Daftar episode tidak ditemukan.")
         return
+
     first = episodes[0]
     s_title = first.series_name or series_name
     year_str = f" ({first.year})" if first.year else ""
     genre_str = f"\n🏷 {escape(first.genre)}" if first.genre else ""
+    kb, active_season, seasons = _episodes_keyboard(episodes, season=season, page=page)
+    season_line = f" • Season {active_season}" if len(seasons) > 1 else ""
     text = (
         f"📺 <b>{escape(s_title)}</b>{year_str}"
         f"{genre_str}\n"
-        f"📂 Tersedia: <b>{len(episodes)} Episode</b>\n\n"
+        f"📂 Tersedia: <b>{len(episodes)} Episode</b>{season_line}\n\n"
         "Pilih episode yang ingin ditonton:"
     )
-    kb = _episodes_keyboard(episodes)
-    if callback.message:
-        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await callback.answer()
+    if isinstance(target, CallbackQuery):
+        if target.message:
+            await target.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("sn:"))
@@ -636,7 +777,20 @@ async def cb_open_series_by_episode_id(callback: CallbackQuery, db: Database) ->
     if not movie or not movie.series_name:
         await callback.answer("Info series tidak ditemukan.", show_alert=True)
         return
-    await _show_series_episodes(callback, db, movie.series_name)
+    await _show_series_episodes(callback, db, movie.series_name, season=movie.season)
+
+
+@router.callback_query(F.data.startswith("eppage:"))
+async def cb_paginate_series_episodes(callback: CallbackQuery, db: Database) -> None:
+    """Switch Season tab or episode page inside a series."""
+    _, anchor_str, season_str, page_str = callback.data.split(":", 3)
+    movie = await db.get_movie(int(anchor_str))
+    if not movie or not movie.series_name:
+        await callback.answer("Daftar episode tidak ditemukan.", show_alert=True)
+        return
+    await _show_series_episodes(
+        callback, db, movie.series_name, season=int(season_str), page=int(page_str)
+    )
 
 
 @router.callback_query(F.data.startswith("p:r:"))
@@ -688,14 +842,18 @@ async def cb_genres(callback: CallbackQuery, db: Database) -> None:
             genres.append(g.strip())
 
     rows: list[list[InlineKeyboardButton]] = []
+    series_first_genres = {"drakor", "dracin", "anime", "donghua", "series"}
     for idx in range(0, len(genres), 2):
         pair = genres[idx : idx + 2]
-        rows.append(
-            [
-                InlineKeyboardButton(text=g, callback_data=f"g:{g[:25]}:0")
-                for g in pair
-            ]
-        )
+        row: list[InlineKeyboardButton] = []
+        for g in pair:
+            cb = (
+                "s:all:0"
+                if g.lower() == "series"
+                else (f"s:{g[:25]}:0" if g.lower() in series_first_genres else f"g:{g[:25]}:0")
+            )
+            row.append(InlineKeyboardButton(text=g, callback_data=cb))
+        rows.append(row)
     rows.append([InlineKeyboardButton(text="Menu Utama", callback_data="menu")])
     if callback.message:
         await callback.message.edit_text(

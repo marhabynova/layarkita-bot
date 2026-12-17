@@ -189,3 +189,47 @@ async def test_affiliate_gate_requires_link_open_before_quiz() -> None:
         assert p_fourth.id == p_first.id
     finally:
         await db.close()
+
+
+def test_season_episode_pagination_and_sosmed_routes() -> None:
+    from datetime import UTC, datetime
+
+    from app.db.base import Movie
+    from app.handlers.user import _SOSMED_CATEGORY_MAP, _episodes_keyboard, _main_menu_kb
+
+    now = datetime.now(UTC)
+    eps = [
+        Movie(
+            id=i,
+            title=f"Solo Leveling — S{1 if i <= 20 else 2} • Eps {i if i <= 20 else i - 20:02d}",
+            year=2024,
+            genre="Anime",
+            quality="720P",
+            file_id=f"f{i}",
+            channel_message_id=i,
+            duration_sec=1440,
+            views_count=0,
+            created_at=now,
+            content_type="series",
+            series_name="Solo Leveling",
+            season=1 if i <= 20 else 2,
+            episode=i if i <= 20 else i - 20,
+        )
+        for i in range(1, 25)
+    ]
+
+    kb1, active_s, seasons = _episodes_keyboard(eps, season=1, page=0)
+    assert active_s == 1
+    assert seasons == [1, 2]
+    all_cbs = [btn.callback_data for row in kb1.inline_keyboard for btn in row]
+    assert f"eppage:{eps[0].id}:2:0" in all_cbs
+    assert f"eppage:{eps[0].id}:1:1" in all_cbs
+
+    kb2, active_s2, _ = _episodes_keyboard(eps, season=2, page=0)
+    assert active_s2 == 2
+    s2_watch = [btn.callback_data for row in kb2.inline_keyboard for btn in row if (btn.callback_data or "").startswith("w:")]
+    assert len(s2_watch) == 4
+
+    menu_cbs = {btn.callback_data for row in _main_menu_kb().inline_keyboard for btn in row}
+    assert {"p:m:0", "s:all:0", "s:Anime:0", "s:Drakor:0", "s:Donghua:0", "s:Dracin:0", "g:Action:0", "g:Dub Indo:0"} <= menu_cbs
+    assert set(_SOSMED_CATEGORY_MAP) == {"anime", "drakor", "donghua", "dracin", "action", "horror", "scifi", "comedy", "romance", "dubindo"}
