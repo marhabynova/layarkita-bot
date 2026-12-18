@@ -712,10 +712,18 @@ async def _queue_prowlarr_torrent(
 
 
 _PROWLARR_SEED_QUERIES: tuple[tuple[str, str, str], ...] = (
-    ("film", "2000", "2025 1080p"),
-    ("film", "2000", "2026 1080p"),
-    ("anime", "5070", "1080p"),
+    ("film", "2000", "Dune Part Two"),
+    ("film", "2000", "Deadpool Wolverine"),
+    ("film", "2000", "Exhuma"),
+    ("film", "2000", "John Wick Chapter 4"),
+    ("film", "2000", "Train to Busan"),
+    ("film", "2000", "Oppenheimer"),
+    ("anime", "5070", "Solo Leveling"),
     ("drakor", "5000", "Korean 1080p"),
+)
+_JUNK_RELEASE_RE = re.compile(
+    r"\b(?:cam|camrip|hdcam|telesync|hdts|sample|not the|real story)\b|\.exe\b",
+    re.IGNORECASE,
 )
 
 
@@ -820,15 +828,14 @@ async def _seed_prowlarr_popular_catalog(
                 )
                 if resp.status_code != 200:
                     continue
+                is_generic_query = query.lower().endswith(("1080p", "720p"))
                 items = [
                     it
                     for it in resp.json()
-                    if int(it.get("seeders") or 0) >= 5
+                    if int(it.get("seeders") or 0) >= 15
                     and 60_000_000 <= int(it.get("size") or 0) <= 1_500_000_000
-                    and not any(
-                        bad in str(it.get("title") or "").lower()
-                        for bad in ("camrip", "hdcam", "telesync", ".exe", "sample")
-                    )
+                    and not _JUNK_RELEASE_RE.search(str(it.get("title") or ""))
+                    and (is_generic_query or _title_matches_query(str(it.get("title") or ""), query))
                 ]
                 items.sort(key=lambda x: int(x.get("seeders") or 0), reverse=True)
                 for it in items:
@@ -1151,6 +1158,28 @@ async def ingest_series_episodes(
     return results
 
 
+_RELEASE_JUNK_RE = re.compile(
+    r"\[[^\]]*\]|\((?:1080p|720p|480p|2160p|4k)\)"
+    r"|\b(?:1080p|720p|480p|2160p|4k|webrip|web-dl|brrip|bluray|bdrip|hdrip|hdcam|camrip|"
+    r"x264|x265|h264|h265|hevc|av1|aac|dd5\.1|ddp5\.1|10bit|ds4k|yify|yts|esub|hindi|eng)\b.*",
+    re.IGNORECASE,
+)
+
+
+def _clean_release_title(raw_stem: str) -> str:
+    """Turn a torrent filename stem into a clean 'Movie Title (Year)' display string."""
+    s = re.sub(r"\[[^\]]*\]", " ", raw_stem)
+    s = s.replace(".", " ").replace("_", " ")
+    s = _RELEASE_JUNK_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip(" -")
+    year_m = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    if year_m:
+        yr = year_m.group(1)
+        base = re.sub(rf"\b{yr}\b", "", s).strip(" -()")
+        return f"{base} ({yr})" if base else s
+    return s or raw_stem
+
+
 async def ingest_completed_qbit_downloads(
     bot: Bot,
     db: Database,
@@ -1200,12 +1229,13 @@ async def ingest_completed_qbit_downloads(
                 too_long_for_tor = False
                 for vf in vid_files[:2]:
                     try:
+                        clean_t = _clean_release_title(vf.stem)
                         res = await ingest_local_file_to_channel(
                             bot=bot,
                             db=db,
                             settings=settings,
                             file_path=vf,
-                            custom_title=f"{vf.stem} | {cat} | 720p",
+                            custom_title=f"{clean_t} | {cat} | 720p",
                             preset=settings.default_quality_preset,
                             translate_sub=settings.auto_translate_subtitles,
                         )

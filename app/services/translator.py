@@ -101,6 +101,44 @@ async def _translate_batch_llm(
 
 _LLM_DISABLED: bool = False
 _FREE_RATE_LIMITED: bool = False
+_GTX_FAILED: bool = False
+
+
+def _parse_gtx_response(payload: object) -> str:
+    """Extract concatenated translated text from Google GTX JSON response."""
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], list):
+        return ""
+    parts: list[str] = []
+    for seg in payload[0]:
+        if isinstance(seg, list) and seg and seg[0]:
+            parts.append(str(seg[0]))
+    return "".join(parts)
+
+
+async def _translate_batch_gtx_tor(texts: list[str], target_lang: str) -> list[str] | None:
+    """Translate a batch via Google GTX over Tor SOCKS5 (avoids direct-IP 429 rate limits)."""
+    from urllib.parse import quote
+
+    from curl_cffi.requests import AsyncSession
+    from curl_cffi.requests.errors import RequestsError
+
+    joined = "\n|||\n".join(t.replace("\n", " ") for t in texts)
+    url = (
+        "https://translate.googleapis.com/translate_a/single"
+        f"?client=gtx&sl=auto&tl={target_lang}&dt=t&q={quote(joined)}"
+    )
+    for proxy in ("socks5h://127.0.0.1:9050", None):
+        try:
+            async with AsyncSession(impersonate="chrome", proxy=proxy) as session:
+                resp = await session.get(url, timeout=12)
+                if resp.status_code == 200:
+                    translated_text = _parse_gtx_response(resp.json())
+                    parts = [p.strip() for p in translated_text.split("|||")]
+                    if len(parts) == len(texts):
+                        return parts
+        except (RequestsError, OSError, ValueError, TimeoutError):
+            continue
+    return None
 
 
 def _translate_batch_free_sync(texts: list[str], target_lang: str) -> list[str]:
@@ -138,13 +176,16 @@ def _translate_batch_free_sync(texts: list[str], target_lang: str) -> list[str]:
 async def translate_texts(
     texts: list[str], target_lang: str, settings: Settings
 ) -> list[str]:
-    """Translate a list of strings using LLM if configured, else free GoogleTranslator."""
+    """Translate a list of strings using LLM -> GTX-over-Tor -> free GoogleTranslator."""
     if not texts:
         return []
     if not _LLM_DISABLED:
         llm_result = await _translate_batch_llm(texts, target_lang, settings)
         if llm_result is not None:
             return llm_result
+    gtx_result = await _translate_batch_gtx_tor(texts, target_lang)
+    if gtx_result is not None:
+        return gtx_result
     return await asyncio.to_thread(_translate_batch_free_sync, texts, target_lang)
 
 
@@ -163,7 +204,7 @@ async def translate_subtitle_file(
         return dest_path
 
     for start in range(0, len(cues), batch_size):
-        if _FREE_RATE_LIMITED and (_LLM_DISABLED or not settings.translate_api_url):
+        if _FREE_RATE_LIMITED and _GTX_FAILED and (_LLM_DISABLED or not settings.translate_api_url):
             break
         chunk = cues[start : start + batch_size]
         translated = await translate_texts([c.text for c in chunk], target_lang, settings)

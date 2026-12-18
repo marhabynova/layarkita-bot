@@ -98,7 +98,14 @@ def _main_menu_kb(settings: Settings | None = None) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🏷 Semua Genre", callback_data="genres"),
-            InlineKeyboardButton(text="🎟 Tiket (12 Jam)", callback_data="ticket"),
+            InlineKeyboardButton(
+                text=(
+                    "🎟 Status Akses"
+                    if (settings is None or settings.unlock_mode == "per_movie")
+                    else "🎟 Tiket (12 Jam)"
+                ),
+                callback_data="ticket",
+            ),
         ],
     ]
     if settings and (settings.vip_stars_7d > 0 or settings.vip_stars_30d > 0):
@@ -321,6 +328,7 @@ async def _handle_watch_request(
         movie.id,
         movie.title,
         vip_enabled=bool(settings.vip_stars_7d > 0 or settings.vip_stars_30d > 0),
+        unlock_mode=settings.unlock_mode,
     )
 
 
@@ -568,14 +576,23 @@ async def cb_main_menu(callback: CallbackQuery, db: Database, settings: Settings
     await callback.answer()
 
 
-async def _format_ticket_status(db: Database, user_id: int) -> str:
-    expiry = await db.get_active_expiry(user_id)
+async def _format_ticket_status(
+    db: Database, user_id: int, settings: Settings | None = None
+) -> str:
     refs = await db.get_referral_count(user_id)
+    if settings is None or settings.unlock_mode == "per_movie":
+        return (
+            "<b>Mode Akses:</b> Wajib Verifikasi per Video\n"
+            f"Total undangan tercatat: <b>{refs}</b>\n\n"
+            "Untuk menonton setiap film atau episode baru, pengguna <b>wajib</b> "
+            "membuka link partner dan menjawab nama produknya terlebih dahulu."
+        )
+    expiry = await db.get_active_expiry(user_id)
     if expiry is None:
         return (
             "<b>Status Tiket:</b> Belum aktif\n"
             f"Total undangan berhasil: <b>{refs}</b>\n\n"
-            "Pilih film apa saja untuk mengaktifkan tiket bebas nonton 12 jam, "
+            "Pilih film apa saja untuk mengaktifkan tiket bebas nonton, "
             "atau undang teman untuk bonus jam gratis."
         )
     now = datetime.now(UTC)
@@ -591,26 +608,26 @@ async def _format_ticket_status(db: Database, user_id: int) -> str:
 
 
 @router.message(Command("tiket"))
-async def cmd_ticket(message: Message, db: Database) -> None:
-    """Show active 12-hour pass status."""
+async def cmd_ticket(message: Message, db: Database, settings: Settings) -> None:
+    """Show active access mode / pass status."""
     if not message.from_user:
         return
-    text = await _format_ticket_status(db, message.from_user.id)
+    text = await _format_ticket_status(db, message.from_user.id, settings)
     kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="Undang Teman (+Bonus)", callback_data="invite")]]
+        inline_keyboard=[[InlineKeyboardButton(text="Undang Teman", callback_data="invite")]]
     )
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(F.data == "ticket")
-async def cb_ticket(callback: CallbackQuery, db: Database) -> None:
-    """Show active pass status from menu."""
+async def cb_ticket(callback: CallbackQuery, db: Database, settings: Settings) -> None:
+    """Show active access mode / pass status from menu."""
     if not callback.from_user or not callback.message:
         return
-    text = await _format_ticket_status(db, callback.from_user.id)
+    text = await _format_ticket_status(db, callback.from_user.id, settings)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Undang Teman (+Bonus)", callback_data="invite")],
+            [InlineKeyboardButton(text="Undang Teman", callback_data="invite")],
             [InlineKeyboardButton(text="Menu Utama", callback_data="menu")],
         ]
     )
@@ -625,10 +642,17 @@ async def _send_invite_info(
     bot_username = me.username or ""
     ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}" if bot_username else "-"
     refs = await db.get_referral_count(user_id)
+    benefit_line = (
+        "Bagikan link berikut ke temanmu untuk mengajak menonton di Layarkita."
+        if settings.unlock_mode == "per_movie"
+        else (
+            f"Bagikan link berikut ke temanmu. Setiap teman baru yang bergabung, "
+            f"kamu dapat bonus bebas nonton <b>+{settings.referral_bonus_hours} jam</b>."
+        )
+    )
     text = (
         "<b>Program Undang Teman</b>\n\n"
-        f"Bagikan link berikut ke temanmu. Setiap teman baru yang bergabung, "
-        f"kamu dapat bonus bebas nonton <b>+{settings.referral_bonus_hours} jam</b>.\n\n"
+        f"{benefit_line}\n\n"
         f"Link kamu:\n<code>{ref_link}</code>\n\n"
         f"Total teman bergabung: <b>{refs}</b>"
     )

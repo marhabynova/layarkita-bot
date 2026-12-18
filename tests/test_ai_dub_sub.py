@@ -55,8 +55,10 @@ async def test_translate_subtitle_file_bails_early_on_rate_limit(
         return list(texts)
 
     monkeypatch.setattr(translator, "_translate_batch_llm", _fake_llm)
+    monkeypatch.setattr(translator, "_translate_batch_gtx_tor", _fake_llm)
     monkeypatch.setattr(translator, "_translate_batch_free_sync", _fake_free)
     monkeypatch.setattr(translator, "_FREE_RATE_LIMITED", True, raising=False)
+    monkeypatch.setattr(translator, "_GTX_FAILED", True, raising=False)
 
     srt_lines = "\n".join(
         f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},500\nLine {i}\n" for i in range(1, 11)
@@ -96,3 +98,12 @@ def test_calc_split_chunks_for_long_movie() -> None:
     assert chunks[0] == (0, 2000)
     assert chunks[1] == (2000, 2000)
     assert chunks[2] == (4000, 2000)
+
+
+def test_parse_gtx_response_extracts_translated_text() -> None:
+    payload = [
+        [["Halo dunia.\n", "Hello world.\n", None, None, 3], ["Apa kabar?", "How are you?", None, None, 3]],
+        None,
+        "en",
+    ]
+    assert translator._parse_gtx_response(payload) == "Halo dunia.\nApa kabar?"

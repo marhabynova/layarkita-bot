@@ -468,3 +468,82 @@ async def test_ingest_oploverz_series_skips_season_gt1_without_season1() -> None
         max_episodes=4,
     )
     assert res == []
+
+
+def test_clean_release_title_strips_torrent_tags() -> None:
+    cleaned = trending_pipeline._clean_release_title(
+        "The.Odyssey.-.The.Real.Story.2026.1080p.WEBRip.x264.AAC-[YTS.GG - YTS.BZ]"
+    )
+    assert cleaned == "The Odyssey - The Real Story (2026)"
+
+
+async def test_seed_prowlarr_rejects_low_seed_mockbusters_and_cam(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posted: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: object, status: int = 200) -> None:
+            self.status_code = status
+            self._payload = payload
+
+        def json(self) -> object:
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, url: str, **_: object) -> _FakeResp:
+            if "/api/v2/torrents/info" in url:
+                return _FakeResp([])
+            return _FakeResp(
+                [
+                    {
+                        "title": "The Odyssey (NOT The Chris Nolan FILM) 1080p",
+                        "seeders": 80,
+                        "size": 900_000_000,
+                        "magnetUrl": "magnet:?xt=urn:btih:mockbuster",
+                    },
+                    {
+                        "title": "John Wick Chapter 4 (2023) 1080p CAM",
+                        "seeders": 90,
+                        "size": 900_000_000,
+                        "magnetUrl": "magnet:?xt=urn:btih:camrip",
+                    },
+                    {
+                        "title": "Exhuma (2024) 1080p BluRay",
+                        "seeders": 8,
+                        "size": 900_000_000,
+                        "magnetUrl": "magnet:?xt=urn:btih:lowseed",
+                    },
+                ]
+            )
+
+        async def post(self, url: str, data: dict[str, object] | None = None, **_: object) -> _FakeResp:
+            posted.append({"url": url, "data": data})
+            return _FakeResp({}, status=200)
+
+    class _FakeDB:
+        async def movie_exists_by_title(self, _t: str) -> bool:
+            return False
+
+    monkeypatch.setattr(trending_pipeline, "AsyncSession", _FakeSession)
+    queued = await trending_pipeline._seed_prowlarr_popular_catalog(
+        _FakeDB(),  # type: ignore[arg-type]
+        Settings(
+            storage_channel_id=-100123,
+            enable_prowlarr_sync=True,
+            prowlarr_api_key="test-key",
+            _env_file=None,
+        ),
+        max_queue=2,
+    )
+    assert queued == 0
+    assert [p for p in posted if "torrents/add" in str(p["url"])] == []

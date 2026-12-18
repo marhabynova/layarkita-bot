@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     expose_docs: bool = False
     webapp_url: str = ""
 
-    unlock_mode: Literal["timed", "per_movie"] = "timed"
+    unlock_mode: Literal["timed", "per_movie"] = "per_movie"
     unlock_duration_hours: int = 12
     max_verify_attempts: int = 5
     verify_cooldown_minutes: int = 10

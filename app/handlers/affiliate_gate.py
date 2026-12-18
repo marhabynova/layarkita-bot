@@ -171,6 +171,7 @@ async def send_affiliate_gate(
     movie_id: int,
     movie_title: str,
     vip_enabled: bool = True,
+    unlock_mode: str = "per_movie",
 ) -> None:
     """Present affiliate link first with clear reminder; hide answer choices until link opened."""
     uid = target.from_user.id if target.from_user else 0
@@ -216,11 +217,16 @@ async def send_affiliate_gate(
     buttons.append([InlineKeyboardButton(text="❌ Batal", callback_data="gate:cancel")])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    intro = (
+        "Untuk menonton video ini, <b>wajib</b> jawab verifikasi produk terlebih dahulu:"
+        if unlock_mode == "per_movie"
+        else "Untuk membuka akses tontonan, ikuti 2 langkah ini:"
+    )
     prompt = (
         f"🔒 <b>{escape(movie_title)}</b>\n\n"
-        f"Untuk bebas nonton <b>12 jam</b>, ikuti 2 langkah ini:\n"
+        f"{intro}\n"
         f"1️⃣ Klik <b>{btn_label}</b> di bawah lalu <b>ingat nama produk {plat_label}</b> yang muncul "
-        "(nanti akan ditanyakan di langkah berikutnya).\n"
+        "(nanti wajib dijawab di langkah berikutnya).\n"
         "2️⃣ Setelah halaman terbuka, klik <b>Sudah Buka Link — Pilih Produk</b> untuk memilih jawabannya.\n\n"
         "<i>Lupa atau link bermasalah? Klik <b>Ganti Produk / Link Lain</b> untuk dapat produk baru.</i>"
     )

@@ -282,3 +282,39 @@ async def test_publish_showcase_card_only_posts_to_pusat_hub() -> None:
     urls = [b.url for row in call_kw["reply_markup"].inline_keyboard for b in row]
     assert "https://t.me/LayarkitaBot?start=w_11" in urls
     assert "https://t.me/LayarkitaBot?start=ser_11" in urls
+
+
+@pytest.mark.asyncio
+async def test_per_movie_strict_affiliate_gate_default() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from aiogram.types import Message
+
+    from app.config import Settings
+    from app.handlers import affiliate_gate
+
+    cfg = Settings()
+    assert cfg.unlock_mode == "per_movie"
+
+    db = SQLiteDatabase(":memory:")
+    await db.init()
+    try:
+        m1 = await db.add_movie("Ip Man", 2008, "Action", "720P", "fid_1", 1)
+        m2 = await db.add_movie("Interstellar", 2014, "Sci-Fi", "720P", "fid_2", 2)
+        p1 = await db.add_affiliate_product("https://s.shopee.co.id/x", "Produk Tes", "tes")
+        await db.grant_access(user_id=42, movie_id=m1, product_id=p1, duration_hours=12)
+
+        assert await db.has_active_access(42, m1, cfg.unlock_mode)
+        assert not await db.has_active_access(42, m2, cfg.unlock_mode)
+
+        msg = MagicMock(spec=Message)
+        msg.from_user = MagicMock(id=42)
+        msg.answer = AsyncMock()
+        await affiliate_gate.send_affiliate_gate(
+            msg, AsyncMock(), db, m2, "Interstellar", vip_enabled=False, unlock_mode="per_movie"
+        )
+        prompt_text = msg.answer.call_args.args[0]
+        assert "wajib" in prompt_text.lower()
+        assert "12 jam" not in prompt_text.lower()
+    finally:
+        await db.close()
